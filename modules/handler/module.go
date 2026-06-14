@@ -20,16 +20,14 @@ type Module struct {
 	CookieName string     `json:"cookie_name,omitempty"`
 	Upstreams  []Upstream `json:"upstreams,omitempty"`
 	cipher     lib.TokenCipher
-	upstreams  []*reverseproxy.Upstream
 	logger     *zap.Logger
 }
 
 type Upstream struct {
-	CIDR      string `json:"cidr,omitempty"`
-	Port      int    `json:"port,omitempty"`
-	Host      string `json:"host,omitempty"`
-	prefix    netip.Prefix
-	upstreams []*reverseproxy.Upstream
+	CIDR   string `json:"cidr,omitempty"`
+	Port   int    `json:"port,omitempty"`
+	Host   string `json:"host,omitempty"`
+	prefix netip.Prefix
 }
 
 func (Module) CaddyModule() caddy.ModuleInfo {
@@ -41,6 +39,9 @@ func (Module) CaddyModule() caddy.ModuleInfo {
 
 func (m *Module) Provision(ctx caddy.Context) (err error) {
 	m.logger = ctx.Logger(m)
+	m.logger.Info("doors module: provisioning",
+		zap.Int("upstreams", len(m.Upstreams)),
+	)
 	if m.Secret == "" {
 		return fmt.Errorf("secret is required")
 	}
@@ -52,7 +53,6 @@ func (m *Module) Provision(ctx caddy.Context) (err error) {
 			return fmt.Errorf("cookie_name is required when using more than 1 upstream")
 		}
 	}
-	m.upstreams = make([]*reverseproxy.Upstream, 0, len(m.Upstreams))
 	for i := range m.Upstreams {
 		upstream := &m.Upstreams[i]
 		if upstream.CIDR == "" {
@@ -71,17 +71,37 @@ func (m *Module) Provision(ctx caddy.Context) (err error) {
 		if err != nil {
 			return fmt.Errorf("invalid upstreams[%d].cidr %q: %w", i, upstream.CIDR, err)
 		}
-		reverseUpstream := &reverseproxy.Upstream{
-			Dial: net.JoinHostPort(
-				upstream.Host,
-				strconv.Itoa(upstream.Port),
-			),
-		}
-		upstream.upstreams = []*reverseproxy.Upstream{reverseUpstream}
-		m.upstreams = append(m.upstreams, reverseUpstream)
+		m.logger.Debug("doors module: upstream configured",
+			zap.Int("index", i),
+			zap.String("cidr", upstream.CIDR),
+			zap.String("host", upstream.Host),
+			zap.Int("port", upstream.Port),
+		)
 	}
 	m.cipher, err = lib.NewTokenCipher(m.Secret)
 	return err
+}
+
+func (u *Upstream) Resolve(logger *zap.Logger) *reverseproxy.Upstream {
+	ips, err := net.LookupHost(u.Host)
+	if err != nil || len(ips) == 0 {
+		logger.Warn("doors module: dns resolution failed, falling back to hostname",
+			zap.String("host", u.Host), zap.Error(err))
+		return &reverseproxy.Upstream{
+			Dial: net.JoinHostPort(u.Host, strconv.Itoa(u.Port)),
+		}
+	}
+	return &reverseproxy.Upstream{
+		Dial: net.JoinHostPort(ips[0], strconv.Itoa(u.Port)),
+	}
+}
+
+func (m *Module) Resolve() []*reverseproxy.Upstream {
+	result := make([]*reverseproxy.Upstream, len(m.Upstreams))
+	for i := range m.Upstreams {
+		result[i] = m.Upstreams[i].Resolve(m.logger)
+	}
+	return result
 }
 
 var (

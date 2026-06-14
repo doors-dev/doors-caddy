@@ -2,11 +2,16 @@ package handler
 
 import (
 	"encoding/base64"
+	"fmt"
+	"net"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest"
 )
 
 var testSecret = base64.StdEncoding.EncodeToString([]byte("16-byte-key-here"))
@@ -28,12 +33,6 @@ func TestProvision_Valid(t *testing.T) {
 	}
 	if m.cipher == nil {
 		t.Error("cipher not set")
-	}
-	if len(m.upstreams) != 1 {
-		t.Errorf("expected 1 compiled upstream, got %d", len(m.upstreams))
-	}
-	if m.upstreams[0].Dial != "app.example.com:8080" {
-		t.Errorf("expected app.example.com:8080, got %s", m.upstreams[0].Dial)
 	}
 }
 
@@ -261,5 +260,148 @@ func TestUnmarshalCaddyfile_InvalidPort(t *testing.T) {
 	err := m.UnmarshalCaddyfile(d)
 	if err == nil || !strings.Contains(err.Error(), "invalid upstream_port") {
 		t.Errorf("expected 'invalid upstream_port', got: %v", err)
+	}
+}
+
+func TestUpstreamResolve_Localhost(t *testing.T) {
+	u := &Upstream{Host: "localhost", Port: 8080}
+	logger := zap.NewNop()
+	result := u.Resolve(logger)
+	if result == nil {
+		t.Fatal("expected non-nil result")
+	}
+	expectedPort := strconv.Itoa(u.Port)
+	if !strings.HasSuffix(result.Dial, ":"+expectedPort) {
+		t.Errorf("Dial should end with :%s, got %q", expectedPort, result.Dial)
+	}
+	host, _, err := net.SplitHostPort(result.Dial)
+	if err != nil {
+		t.Fatalf("failed to parse Dial %q: %v", result.Dial, err)
+	}
+	if host != "127.0.0.1" && host != "::1" {
+		t.Errorf("expected resolved IP to be 127.0.0.1 or ::1, got %q", host)
+	}
+}
+
+func TestUpstreamResolve_FailedFallback(t *testing.T) {
+	u := &Upstream{Host: "this-host-cannot-exist-.invalid", Port: 9090}
+	logger := zaptest.NewLogger(t)
+	result := u.Resolve(logger)
+	if result == nil {
+		t.Fatal("expected non-nil result (fallback)")
+	}
+	expectedDial := net.JoinHostPort(u.Host, strconv.Itoa(u.Port))
+	if result.Dial != expectedDial {
+		t.Errorf("expected fallback dial %q, got %q", expectedDial, result.Dial)
+	}
+}
+
+func TestModuleResolve_SingleUpstream(t *testing.T) {
+	m := &Module{
+		logger: zap.NewNop(),
+		Upstreams: []Upstream{
+			{Host: "localhost", Port: 8080},
+		},
+	}
+	results := m.Resolve()
+	if len(results) != 1 {
+		t.Fatalf("expected 1 result, got %d", len(results))
+	}
+	host, _, err := net.SplitHostPort(results[0].Dial)
+	if err != nil {
+		t.Fatalf("failed to parse Dial: %v", err)
+	}
+	if host != "127.0.0.1" && host != "::1" {
+		t.Errorf("expected resolved IP to be 127.0.0.1 or ::1, got %q", host)
+	}
+}
+
+func TestModuleResolve_MultipleUpstreams(t *testing.T) {
+	m := &Module{
+		logger: zap.NewNop(),
+		Upstreams: []Upstream{
+			{Host: "localhost", Port: 8080},
+			{Host: "this-host-cannot-exist-.invalid", Port: 9090},
+		},
+	}
+	results := m.Resolve()
+	if len(results) != 2 {
+		t.Fatalf("expected 2 results, got %d", len(results))
+	}
+	for i, upstream := range results {
+		if upstream == nil {
+			t.Errorf("result[%d] is nil", i)
+			continue
+		}
+		if upstream.Dial == "" {
+			t.Errorf("result[%d].Dial is empty", i)
+		}
+	}
+}
+
+func TestUpstreamResolve_PortPreserved(t *testing.T) {
+	ports := []int{80, 443, 3000, 65535}
+	for _, port := range ports {
+		t.Run(fmt.Sprintf("port_%d", port), func(t *testing.T) {
+			u := &Upstream{Host: "localhost", Port: port}
+			logger := zap.NewNop()
+			result := u.Resolve(logger)
+			_, portStr, err := net.SplitHostPort(result.Dial)
+			if err != nil {
+				t.Fatalf("failed to parse Dial %q: %v", result.Dial, err)
+			}
+			if portStr != strconv.Itoa(port) {
+				t.Errorf("expected port %d, got %s", port, portStr)
+			}
+		})
+	}
+}
+
+func TestUpstreamResolve_ResolvesToIP(t *testing.T) {
+	u := &Upstream{Host: "localhost", Port: 8080}
+	result := u.Resolve(zap.NewNop())
+
+	host, _, err := net.SplitHostPort(result.Dial)
+	if err != nil {
+		t.Fatalf("Dial %q is not a valid host:port: %v", result.Dial, err)
+	}
+	if ip := net.ParseIP(host); ip == nil {
+		t.Errorf("resolved host %q is not a valid IP — resolution did not happen", host)
+	}
+}
+
+func TestUpstreamResolve_DialNotHostname(t *testing.T) {
+	u := &Upstream{Host: "localhost", Port: 8080}
+	result := u.Resolve(zap.NewNop())
+
+	wrongDial := net.JoinHostPort(u.Host, strconv.Itoa(u.Port))
+	if result.Dial == wrongDial {
+		t.Errorf("Dial %q equals hostname-based fallback — resolution did not happen", result.Dial)
+	}
+}
+
+func TestUpstreamResolve_EachCallFresh(t *testing.T) {
+	u := &Upstream{Host: "localhost", Port: 8080}
+	logger := zap.NewNop()
+	r1 := u.Resolve(logger)
+	r2 := u.Resolve(logger)
+
+	if r1 == r2 {
+		t.Error("each Resolve call should return a new *reverseproxy.Upstream")
+	}
+
+	h1, _, err := net.SplitHostPort(r1.Dial)
+	if err != nil {
+		t.Fatalf("r1.Dial invalid: %v", err)
+	}
+	h2, _, err := net.SplitHostPort(r2.Dial)
+	if err != nil {
+		t.Fatalf("r2.Dial invalid: %v", err)
+	}
+	if net.ParseIP(h1) == nil {
+		t.Errorf("r1 host %q is not a valid IP", h1)
+	}
+	if net.ParseIP(h2) == nil {
+		t.Errorf("r2 host %q is not a valid IP", h2)
 	}
 }

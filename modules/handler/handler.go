@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"errors"
 	"net"
 	"net/http"
 	"strconv"
@@ -12,15 +11,21 @@ import (
 	"go.uber.org/zap"
 )
 
-var errorDecode = errors.New("failed to decode dynamic upstream: stale client, wrong configuration or attack")
-var errorCIDR = errors.New("upstream failed CIDR match: stale client, wrong configuration or attack")
-
 func (m *Module) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	m.logger.Debug("doors handler: request received",
+		zap.String("host", r.Host),
+		zap.String("url", r.URL.Path),
+		zap.String("remote_addr", r.RemoteAddr),
+		zap.String("method", r.Method),
+	)
 	token, ok := tokenFromPath(r.URL.Path)
 	if !ok {
 		m.setCommonUpstreams(r)
 		return next.ServeHTTP(w, r)
 	}
+	m.logger.Debug("doors handler: system path matched",
+		zap.String("path", r.URL.Path),
+	)
 	if !m.setSystemUpstreams(token, r) {
 		w.WriteHeader(http.StatusGone)
 		return nil
@@ -31,7 +36,7 @@ func (m *Module) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 func (m *Module) setSystemUpstreams(token string, r *http.Request) bool {
 	ip, err := m.cipher.Decode(token)
 	if err != nil {
-		m.logger.Warn(errorDecode.Error(),
+		m.logger.Warn("doors handler: failed to decode system token",
 			zap.Error(err),
 			zap.String("method", r.Method),
 			zap.String("path", r.URL.Path),
@@ -40,10 +45,17 @@ func (m *Module) setSystemUpstreams(token string, r *http.Request) bool {
 		)
 		return false
 	}
+	m.logger.Debug("doors handler: token decoded",
+		zap.String("ip", ip.String()),
+	)
 	for _, upstream := range m.Upstreams {
 		if !upstream.prefix.Contains(ip) {
 			continue
 		}
+		m.logger.Debug("doors handler: CIDR match found for system request",
+			zap.String("ip", ip.String()),
+			zap.String("cidr", upstream.CIDR),
+		)
 		common.SetUpstreams(r, []*reverseproxy.Upstream{{
 			Dial: net.JoinHostPort(
 				ip.String(),
@@ -52,43 +64,63 @@ func (m *Module) setSystemUpstreams(token string, r *http.Request) bool {
 		}})
 		return true
 	}
+	m.logger.Warn("doors handler: no CIDR match for system request",
+		zap.String("ip", ip.String()),
+		zap.String("method", r.Method),
+		zap.String("path", r.URL.Path),
+	)
 	return false
 }
 
 func (m *Module) setCommonUpstreams(r *http.Request) {
 	if len(m.Upstreams) == 1 {
-		common.SetUpstreams(r, m.upstreams)
+		m.logger.Debug("doors handler: using single upstream",
+			zap.String("host", m.Upstreams[0].Host),
+			zap.Int("port", m.Upstreams[0].Port),
+		)
+		common.SetUpstreams(r, m.Resolve())
 		return
 	}
 	token, ok := tokenFromCookie(m.CookieName, r)
 	if !ok {
-		common.SetUpstreams(r, m.upstreams)
+		m.logger.Debug("doors handler: no cookie, using all upstreams")
+		common.SetUpstreams(r, m.Resolve())
 		return
 	}
 	ip, err := m.cipher.Decode(token)
 	if err != nil {
-		m.logger.Warn(errorDecode.Error(),
+		m.logger.Warn("doors handler: failed to decode cookie token",
 			zap.Error(err),
+			zap.String("cookie_name", m.CookieName),
 			zap.String("method", r.Method),
 			zap.String("path", r.URL.Path),
 			zap.String("host", r.Host),
 			zap.String("remote_addr", r.RemoteAddr),
 		)
-		common.SetUpstreams(r, m.upstreams)
+		common.SetUpstreams(r, m.Resolve())
 		return
 	}
+	m.logger.Debug("doors handler: cookie token decoded",
+		zap.String("cookie_name", m.CookieName),
+		zap.String("ip", ip.String()),
+	)
 	for _, upstream := range m.Upstreams {
 		if !upstream.prefix.Contains(ip) {
 			continue
 		}
-		common.SetUpstreams(r, upstream.upstreams)
+		m.logger.Debug("doors handler: CIDR match found for cookie request",
+			zap.String("ip", ip.String()),
+			zap.String("cidr", upstream.CIDR),
+			zap.String("host", upstream.Host),
+		)
+		common.SetUpstreams(r, []*reverseproxy.Upstream{upstream.Resolve(m.logger)})
 		return
 	}
-	m.logger.Warn(errorCIDR.Error(),
+	m.logger.Warn("doors handler: no CIDR match for cookie token, using all upstreams",
+		zap.String("ip", ip.String()),
+		zap.String("cookie_name", m.CookieName),
 		zap.String("method", r.Method),
 		zap.String("path", r.URL.Path),
-		zap.String("host", r.Host),
-		zap.String("remote_addr", r.RemoteAddr),
 	)
-	common.SetUpstreams(r, m.upstreams)
+	common.SetUpstreams(r, m.Resolve())
 }
