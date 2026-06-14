@@ -94,7 +94,7 @@ example.com {
   (required when more than one upstream).
 - `upstream` blocks:
   - `pod_cidr` — CIDR covering all pods on this server (required).
-  - `host` — DNS name resolving to the fresh deployment (required).
+  - `host` — DNS name of a headless Service (`clusterIP: None`) that resolves to pod IPs (required).
   - `upstream_port` — Port the Doors app listens on (required).
 
 For horizontal scaling, add more `upstream` blocks in `doors_handler` to balance load across multiple nodes. Each node must have a non-overlapping CIDR (e.g. `10.42.1.0/24` and `10.42.2.0/24`):
@@ -231,9 +231,10 @@ draining. If the token fails to decrypt or matches no CIDR,
 `doors_handler` returns `410 Gone` and the Doors client performs a full
 page reload.
 
-**Normal requests, single upstream**. `doors_handler` always stores the
-host-based upstream. `doors_upstreams` reads it and the reverse proxy
-routes to the host, which resolves to the fresh deployment.
+**Normal requests, single upstream**. `doors_handler` stores the
+host-based upstream. `doors_upstreams` resolves the host to a pod IP
+on every request and passes the raw IP to Caddy, so connection pooling
+does not stick to old pods.
 
 **Normal requests, multiple upstreams**. `doors_handler` reads the
 `upstream` cookie (encrypted pod IP, set by Doors via
@@ -241,6 +242,31 @@ routes to the host, which resolves to the fresh deployment.
 the matching server's host, keeping the session on the same server. No
 cookie means a new session — all upstream hosts are stored and Caddy's
 load-balancing policy selects one.
+
+### DNS and connection pooling
+
+`doors_upstreams` resolves the Service DNS to pod IPs on every request
+and passes a raw IP to Caddy. Go's HTTP connection pool is keyed by
+`host:port`, so raw IPs give each pod a distinct pool key — idle
+connections to old pods are not reused after a rollout.
+
+The Kubernetes Service **must be headless** (`clusterIP: None`). With
+a standard ClusterIP, kube-proxy keeps existing TCP connections pinned
+to the old pod even after endpoints switch. A headless service returns
+pod IPs directly, bypassing kube-proxy entirely.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: app-site
+spec:
+  clusterIP: None
+  selector:
+    app: doors-site
+  ports:
+    - port: 8080
+```
 
 ### Rolling deployment
 
