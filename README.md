@@ -231,10 +231,10 @@ draining. If the token fails to decrypt or matches no CIDR,
 `doors_handler` returns `410 Gone` and the Doors client performs a full
 page reload.
 
-**Normal requests, single upstream**. `doors_handler` stores the
-host-based upstream. `doors_upstreams` resolves the host to a pod IP
-on every request and passes the raw IP to Caddy, so connection pooling
-does not stick to old pods.
+**Normal requests, single upstream**. `doors_handler` resolves the host
+to a pod IP via DNS and stores the raw IP upstream. `doors_upstreams`
+reads it and passes it to Caddy, so connection pooling does not stick
+to old pods.
 
 **Normal requests, multiple upstreams**. `doors_handler` reads the
 `upstream` cookie (encrypted pod IP, set by Doors via
@@ -245,10 +245,11 @@ load-balancing policy selects one.
 
 ### DNS and connection pooling
 
-`doors_upstreams` resolves the Service DNS to pod IPs on every request
-and passes a raw IP to Caddy. Go's HTTP connection pool is keyed by
-`host:port`, so raw IPs give each pod a distinct pool key — idle
-connections to old pods are not reused after a rollout.
+For normal requests, `doors_handler` resolves the Service DNS to pod IPs
+via `net.LookupHost` and passes a raw IP to Caddy. System requests
+(`/~/*`) contain an encrypted pod IP — they bypass DNS entirely. Go's
+HTTP connection pool is keyed by `host:port`, so raw IPs give each pod a
+distinct pool key — idle connections to old pods are not reused.
 
 The Kubernetes Service **must be headless** (`clusterIP: None`). With
 a standard ClusterIP, kube-proxy keeps existing TCP connections pinned
