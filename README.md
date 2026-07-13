@@ -135,7 +135,7 @@ upstreams from the request context populated by `doors_handler`.
                                 },
                                 {
                                     "handler": "reverse_proxy",
-                                    "upstreams": {
+                                    "dynamic_upstreams": {
                                         "source": "doors_upstreams"
                                     }
                                 }

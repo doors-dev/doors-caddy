@@ -263,6 +263,169 @@ func TestUnmarshalCaddyfile_InvalidPort(t *testing.T) {
 	}
 }
 
+func TestUnmarshalCaddyfile_CookieName(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`doors_handler {
+	secret c2VjcmV0
+	cookie_name upstream
+	upstream {
+		pod_cidr 10.0.0.0/24
+		host app.example.com
+		upstream_port 8080
+	}
+}`)
+	var m Module
+	err := m.UnmarshalCaddyfile(d)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if m.CookieName != "upstream" {
+		t.Errorf("expected cookie_name upstream, got %q", m.CookieName)
+	}
+}
+
+func TestUnmarshalCaddyfile_CookieNameMissingArg(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`doors_handler {
+	cookie_name
+}`)
+	var m Module
+	err := m.UnmarshalCaddyfile(d)
+	if err == nil {
+		t.Fatal("expected error for missing cookie_name argument")
+	}
+}
+
+// TestUnmarshalCaddyfile_ReadmeMultiUpstream parses the README's multi-upstream
+// Caddyfile example (secret + cookie_name + two non-overlapping upstream blocks)
+// end to end: it must parse AND provision without error.
+func TestUnmarshalCaddyfile_ReadmeMultiUpstream(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`doors_handler {
+	secret ` + testSecret + `
+	cookie_name upstream
+	upstream {
+		pod_cidr 10.0.1.0/24
+		host svc.namespace.svc.cluster.local
+		upstream_port 8080
+	}
+	upstream {
+		pod_cidr 10.0.2.0/24
+		host svc-2.namespace.svc.cluster.local
+		upstream_port 8080
+	}
+}`)
+	var m Module
+	if err := m.UnmarshalCaddyfile(d); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if err := m.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("provision: %v", err)
+	}
+	if len(m.Upstreams) != 2 {
+		t.Fatalf("expected 2 upstreams, got %d", len(m.Upstreams))
+	}
+	if m.CookieName != "upstream" {
+		t.Errorf("expected cookie_name upstream, got %q", m.CookieName)
+	}
+}
+
+func TestUnmarshalCaddyfile_DuplicateSecret(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`doors_handler {
+	secret c2VjcmV0
+	secret othervalue
+}`)
+	var m Module
+	err := m.UnmarshalCaddyfile(d)
+	if err == nil || !strings.Contains(err.Error(), "duplicate subdirective") {
+		t.Errorf("expected 'duplicate subdirective', got: %v", err)
+	}
+}
+
+func TestUnmarshalCaddyfile_DuplicateCookieName(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`doors_handler {
+	cookie_name a
+	cookie_name b
+}`)
+	var m Module
+	err := m.UnmarshalCaddyfile(d)
+	if err == nil || !strings.Contains(err.Error(), "duplicate subdirective") {
+		t.Errorf("expected 'duplicate subdirective', got: %v", err)
+	}
+}
+
+func TestUnmarshalCaddyfile_DuplicateUpstreamSub(t *testing.T) {
+	tests := []struct {
+		name  string
+		block string
+	}{
+		{"pod_cidr", `pod_cidr 10.0.0.0/24
+		pod_cidr 10.0.1.0/24
+		host app.example.com
+		upstream_port 8080`},
+		{"host", `pod_cidr 10.0.0.0/24
+		host app1.example.com
+		host app2.example.com
+		upstream_port 8080`},
+		{"upstream_port", `pod_cidr 10.0.0.0/24
+		host app.example.com
+		upstream_port 8080
+		upstream_port 8081`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := caddyfile.NewTestDispenser(`doors_handler {
+	upstream {
+		` + tt.block + `
+	}
+}`)
+			var m Module
+			err := m.UnmarshalCaddyfile(d)
+			if err == nil || !strings.Contains(err.Error(), "duplicate upstream subdirective") {
+				t.Errorf("expected 'duplicate upstream subdirective', got: %v", err)
+			}
+		})
+	}
+}
+
+func TestProvision_OverlappingCIDR(t *testing.T) {
+	tests := []struct {
+		name         string
+		cidrA, cidrB string
+	}{
+		{"identical", "10.0.0.0/24", "10.0.0.0/24"},
+		{"subset", "10.0.0.0/24", "10.0.0.0/25"},
+		{"superset", "10.0.0.0/25", "10.0.0.0/24"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := &Module{
+				Secret:     testSecret,
+				CookieName: "upstream",
+				Upstreams: []Upstream{
+					{CIDR: tt.cidrA, Host: "app1.example.com", Port: 8080},
+					{CIDR: tt.cidrB, Host: "app2.example.com", Port: 8081},
+				},
+			}
+			err := m.Provision(caddy.Context{})
+			if err == nil || !strings.Contains(err.Error(), "overlap") {
+				t.Errorf("expected overlap error, got: %v", err)
+			}
+		})
+	}
+}
+
+func TestProvision_NonOverlappingCIDR(t *testing.T) {
+	m := &Module{
+		Secret:     testSecret,
+		CookieName: "upstream",
+		Upstreams: []Upstream{
+			{CIDR: "10.0.1.0/24", Host: "app1.example.com", Port: 8080},
+			{CIDR: "10.0.2.0/24", Host: "app2.example.com", Port: 8081},
+		},
+	}
+	if err := m.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("unexpected error for non-overlapping CIDRs: %v", err)
+	}
+}
+
 func TestUpstreamResolve_Localhost(t *testing.T) {
 	u := &Upstream{Host: "localhost", Port: 8080}
 	logger := zap.NewNop()

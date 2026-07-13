@@ -126,6 +126,40 @@ func TestGeoUnmarshalCaddyfile_InvalidDuration(t *testing.T) {
 	}
 }
 
+func TestGeoUnmarshalCaddyfile_NoDomains(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`doors_geo {
+	tarball_url https://example.com/geo.tar.gz
+	update_interval 12h
+	download_timeout 60s
+}`)
+	var m Module
+	err := m.UnmarshalCaddyfile(d)
+	if err == nil || !strings.Contains(err.Error(), "at least one domain block") {
+		t.Errorf("expected 'at least one domain block' error, got: %v", err)
+	}
+}
+
+func TestGeoUnmarshalCaddyfile_Empty(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`doors_geo {
+}`)
+	var m Module
+	err := m.UnmarshalCaddyfile(d)
+	if err == nil || !strings.Contains(err.Error(), "at least one domain block") {
+		t.Errorf("expected 'at least one domain block' error, got: %v", err)
+	}
+}
+
+func TestGeoUnmarshalCaddyfile_InlineArgs(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`doors_geo unexpected {
+	example.com { US }
+}`)
+	var m Module
+	err := m.UnmarshalCaddyfile(d)
+	if err == nil || !strings.Contains(err.Error(), "no inline arguments") {
+		t.Errorf("expected inline-arguments error, got: %v", err)
+	}
+}
+
 func TestGeoProvision_Defaults(t *testing.T) {
 	srv := archiveServer(t)
 	defer srv.Close()

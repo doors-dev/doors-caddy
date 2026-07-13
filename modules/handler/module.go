@@ -78,6 +78,14 @@ func (m *Module) Provision(ctx caddy.Context) (err error) {
 			zap.Int("port", upstream.Port),
 		)
 	}
+	for i := range m.Upstreams {
+		for j := i + 1; j < len(m.Upstreams); j++ {
+			if m.Upstreams[i].prefix.Overlaps(m.Upstreams[j].prefix) {
+				return fmt.Errorf("upstreams[%d].cidr %q overlaps upstreams[%d].cidr %q; upstream CIDRs must not overlap",
+					i, m.Upstreams[i].CIDR, j, m.Upstreams[j].CIDR)
+			}
+		}
+	}
 	m.cipher, err = lib.NewTokenCipher(m.Secret)
 	return err
 }
@@ -112,13 +120,30 @@ var (
 
 func (m *Module) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	d.Next()
+	var secretSet, cookieNameSet bool
 	for d.NextBlock(0) {
 		switch d.Val() {
 		case "secret":
+			if secretSet {
+				return d.Errf("duplicate subdirective %q", d.Val())
+			}
+			secretSet = true
 			if !d.NextArg() {
 				return d.ArgErr()
 			}
 			m.Secret = d.Val()
+			if d.NextArg() {
+				return d.ArgErr()
+			}
+		case "cookie_name":
+			if cookieNameSet {
+				return d.Errf("duplicate subdirective %q", d.Val())
+			}
+			cookieNameSet = true
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			m.CookieName = d.Val()
 			if d.NextArg() {
 				return d.ArgErr()
 			}
@@ -127,10 +152,15 @@ func (m *Module) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.ArgErr()
 			}
 			var upstream Upstream
+			var cidrSet, hostSet, portSet bool
 			nesting := d.Nesting()
 			for d.NextBlock(nesting) {
 				switch d.Val() {
 				case "pod_cidr":
+					if cidrSet {
+						return d.Errf("duplicate upstream subdirective %q", d.Val())
+					}
+					cidrSet = true
 					if !d.NextArg() {
 						return d.ArgErr()
 					}
@@ -139,6 +169,10 @@ func (m *Module) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 						return d.ArgErr()
 					}
 				case "host":
+					if hostSet {
+						return d.Errf("duplicate upstream subdirective %q", d.Val())
+					}
+					hostSet = true
 					if !d.NextArg() {
 						return d.ArgErr()
 					}
@@ -147,6 +181,10 @@ func (m *Module) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 						return d.ArgErr()
 					}
 				case "upstream_port":
+					if portSet {
+						return d.Errf("duplicate upstream subdirective %q", d.Val())
+					}
+					portSet = true
 					if !d.NextArg() {
 						return d.ArgErr()
 					}

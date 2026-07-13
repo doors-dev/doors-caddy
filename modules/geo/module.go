@@ -38,6 +38,9 @@ func (Module) CaddyModule() caddy.ModuleInfo {
 func (m *Module) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	m.Redirects = make(map[string][]string)
 	for d.Next() {
+		if d.NextArg() {
+			return d.Errf("doors_geo takes no inline arguments, got %q", d.Val())
+		}
 		for d.NextBlock(0) {
 			key := d.Val()
 			switch key {
@@ -93,6 +96,10 @@ func (m *Module) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				}
 			}
 		}
+	}
+
+	if len(m.Redirects) == 0 {
+		return d.Err("doors_geo requires at least one domain block with country codes")
 	}
 
 	return nil
