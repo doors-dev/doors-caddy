@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -442,7 +444,28 @@ func TestUpdater_BodySizeLimit(t *testing.T) {
 	}
 	err := u.update()
 	if err == nil {
-		t.Fatal("expected error for oversized body (truncated to non-gzip)")
+		t.Fatal("expected explicit error for oversized body, got nil")
+	}
+	if !errors.Is(err, errorRequest) {
+		t.Errorf("expected errorRequest (size limit), got %v", err)
+	}
+}
+
+// #17: cappedReader bounds decompressed bytes, surfacing a bomb as an error
+// rather than truncating silently or allocating without limit.
+func TestCappedReader(t *testing.T) {
+	src := bytes.Repeat([]byte("x"), 100)
+
+	out, err := io.ReadAll(&cappedReader{r: bytes.NewReader(src), n: 200})
+	if err != nil {
+		t.Fatalf("under cap: unexpected error: %v", err)
+	}
+	if len(out) != 100 {
+		t.Errorf("under cap: expected 100 bytes, got %d", len(out))
+	}
+
+	if _, err := io.ReadAll(&cappedReader{r: bytes.NewReader(src), n: 50}); !errors.Is(err, errTooLarge) {
+		t.Errorf("over cap: expected errTooLarge, got %v", err)
 	}
 }
 

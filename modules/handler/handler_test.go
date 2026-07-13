@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -13,6 +14,22 @@ import (
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/reverseproxy"
 	"github.com/doors-dev/doors-caddy/common"
 )
+
+// stubClusterDNS maps the test upstream hostnames to fixed pod IPs so the
+// normal-request path resolves deterministically without touching the network.
+func stubClusterDNS(t *testing.T) {
+	ips := map[string]string{
+		"app.example.com":  "10.0.0.5",
+		"app2.example.com": "10.0.1.5",
+	}
+	stubLookup(t, func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		ip, ok := ips[host]
+		if !ok {
+			return nil, fmt.Errorf("no DNS stub for %q", host)
+		}
+		return []netip.Addr{netip.MustParseAddr(ip)}, nil
+	})
+}
 
 type nextHandler func(http.ResponseWriter, *http.Request) error
 
@@ -34,7 +51,7 @@ func provisionedModule(t *testing.T, opts ...func(*Module)) *Module {
 	t.Helper()
 	m := &Module{
 		Secret: testSecretHex,
-		Upstreams: []Upstream{
+		Upstreams: []*Upstream{
 			{CIDR: "10.0.0.0/24", Host: "app.example.com", Port: 8080},
 		},
 	}
@@ -49,7 +66,7 @@ func provisionedModule(t *testing.T, opts ...func(*Module)) *Module {
 
 func withUpstream(cidr, host string, port int) func(*Module) {
 	return func(m *Module) {
-		m.Upstreams = append(m.Upstreams, Upstream{CIDR: cidr, Host: host, Port: port})
+		m.Upstreams = append(m.Upstreams, &Upstream{CIDR: cidr, Host: host, Port: port})
 	}
 }
 
@@ -176,6 +193,7 @@ func TestSystemRequest_PathWithRest(t *testing.T) {
 }
 
 func TestNormalRequest_SingleUpstream(t *testing.T) {
+	stubClusterDNS(t)
 	m := provisionedModule(t)
 	req := testRequest("GET", "/normal/path", "example.com")
 
@@ -196,12 +214,13 @@ func TestNormalRequest_SingleUpstream(t *testing.T) {
 	if len(upstreams) != 1 {
 		t.Fatalf("expected 1 upstream, got %d", len(upstreams))
 	}
-	if upstreams[0].Dial != "app.example.com:8080" {
-		t.Errorf("expected host-based upstream, got %q", upstreams[0].Dial)
+	if upstreams[0].Dial != "10.0.0.5:8080" {
+		t.Errorf("expected resolved pod IP 10.0.0.5:8080, got %q", upstreams[0].Dial)
 	}
 }
 
 func TestNormalRequest_SingleUpstream_IgnoresCookie(t *testing.T) {
+	stubClusterDNS(t)
 	m := provisionedModule(t)
 	ip := "10.0.0.5"
 	token := m.cipher.Encode(mustParseAddr(ip))
@@ -225,12 +244,13 @@ func TestNormalRequest_SingleUpstream_IgnoresCookie(t *testing.T) {
 	if len(upstreams) != 1 {
 		t.Fatalf("expected 1 upstream, got %d", len(upstreams))
 	}
-	if upstreams[0].Dial != "app.example.com:8080" {
-		t.Errorf("single upstream should ignore cookie; expected app.example.com:8080, got %q", upstreams[0].Dial)
+	if upstreams[0].Dial != "10.0.0.5:8080" {
+		t.Errorf("single upstream should ignore cookie; expected 10.0.0.5:8080, got %q", upstreams[0].Dial)
 	}
 }
 
 func TestNormalRequest_MultiUpstream_ValidCookie(t *testing.T) {
+	stubClusterDNS(t)
 	m := provisionedModule(t,
 		withUpstream("10.0.1.0/24", "app2.example.com", 8081),
 		withCookieName("doors_upstream"),
@@ -257,12 +277,13 @@ func TestNormalRequest_MultiUpstream_ValidCookie(t *testing.T) {
 	if len(upstreams) != 1 {
 		t.Fatalf("expected 1 pinned upstream, got %d", len(upstreams))
 	}
-	if upstreams[0].Dial != "app2.example.com:8081" {
-		t.Errorf("expected app2.example.com:8081, got %q", upstreams[0].Dial)
+	if upstreams[0].Dial != "10.0.1.5:8081" {
+		t.Errorf("expected pinned pod 10.0.1.5:8081, got %q", upstreams[0].Dial)
 	}
 }
 
 func TestNormalRequest_MultiUpstream_NoCookie(t *testing.T) {
+	stubClusterDNS(t)
 	m := provisionedModule(t,
 		withUpstream("10.0.1.0/24", "app2.example.com", 8081),
 		withCookieName("doors_upstream"),
@@ -289,6 +310,7 @@ func TestNormalRequest_MultiUpstream_NoCookie(t *testing.T) {
 }
 
 func TestNormalRequest_MultiUpstream_InvalidCookie(t *testing.T) {
+	stubClusterDNS(t)
 	m := provisionedModule(t,
 		withUpstream("10.0.1.0/24", "app2.example.com", 8081),
 		withCookieName("doors_upstream"),
@@ -316,6 +338,7 @@ func TestNormalRequest_MultiUpstream_InvalidCookie(t *testing.T) {
 }
 
 func TestNormalRequest_MultiUpstream_CIDRMismatch(t *testing.T) {
+	stubClusterDNS(t)
 	m := provisionedModule(t,
 		withUpstream("10.0.1.0/24", "app2.example.com", 8081),
 		withCookieName("doors_upstream"),

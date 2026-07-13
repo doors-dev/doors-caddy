@@ -379,3 +379,76 @@ func archiveServer(t *testing.T) *httptest.Server {
 		w.WriteHeader(http.StatusNotModified)
 	}))
 }
+
+// #19: JSON-configured country codes (which the Caddyfile path would uppercase)
+// must be normalized to the uppercase codes the database stores.
+func TestGeoProvision_UppercasesCountryCodes(t *testing.T) {
+	srv := archiveServer(t)
+	defer srv.Close()
+
+	m := &Module{
+		TarballURL: srv.URL,
+		Redirects:  map[string][]string{"us.example.com": {"us", " ca "}},
+	}
+	if err := m.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("provision: %v", err)
+	}
+	defer m.Cleanup()
+
+	if m.lookup["US"] != "us.example.com" {
+		t.Errorf("expected US normalized, got lookup=%v", m.lookup)
+	}
+	if m.lookup["CA"] != "us.example.com" {
+		t.Errorf("expected CA normalized (trimmed+uppercased), got lookup=%v", m.lookup)
+	}
+}
+
+// A country code mapped to two different domains is a config error, not a
+// silent nondeterministic route.
+func TestGeoProvision_RejectsCountryCollision(t *testing.T) {
+	srv := archiveServer(t)
+	defer srv.Close()
+
+	m := &Module{
+		TarballURL: srv.URL,
+		Redirects: map[string][]string{
+			"us.example.com": {"US", "CA"},
+			"eu.example.com": {"CA"}, // CA collides with us.example.com
+		},
+	}
+	err := m.Provision(caddy.Context{})
+	if err == nil {
+		m.Cleanup()
+		t.Fatal("expected error for country mapped to two domains")
+	}
+	if !strings.Contains(err.Error(), "CA") {
+		t.Errorf("expected collision error naming CA, got: %v", err)
+	}
+}
+
+// #16: modules with the same tarball URL and schedule share one background
+// service instead of each launching its own updater.
+func TestGeoProvision_SharesService(t *testing.T) {
+	srv := archiveServer(t)
+	defer srv.Close()
+
+	mk := func() *Module {
+		return &Module{
+			TarballURL: srv.URL,
+			Redirects:  map[string][]string{"us.example.com": {"US"}},
+		}
+	}
+	m1, m2 := mk(), mk()
+	if err := m1.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("m1 provision: %v", err)
+	}
+	defer m1.Cleanup()
+	if err := m2.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("m2 provision: %v", err)
+	}
+	defer m2.Cleanup()
+
+	if m1.service == nil || m1.service != m2.service {
+		t.Error("modules sharing a tarball URL/schedule should share one *geoService")
+	}
+}

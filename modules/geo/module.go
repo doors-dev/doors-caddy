@@ -18,6 +18,14 @@ const (
 	minUpdateInterval = time.Minute
 )
 
+// geoServices shares one background database updater across module instances
+// that use the same tarball URL and schedule. Caddy provisions a new module on
+// every config reload (before cleaning up the old one) and once per site block;
+// without sharing, each would re-download the database and serve an outage
+// window until it finished. The UsagePool keeps the populated service alive as
+// long as any module references it.
+var geoServices = caddy.NewUsagePool()
+
 type Module struct {
 	TarballURL      string              `json:"tarball_url,omitempty"`
 	UpdateInterval  caddy.Duration      `json:"update_interval,omitempty"`
@@ -25,6 +33,7 @@ type Module struct {
 	Redirects       map[string][]string `json:"redirects,omitempty"`
 	lookup          map[string]string
 	service         *geoService
+	serviceKey      string
 	logger          *zap.Logger
 }
 
@@ -109,7 +118,15 @@ func (m *Module) Provision(ctx caddy.Context) (err error) {
 	m.lookup = make(map[string]string)
 	for domain, countries := range m.Redirects {
 		for _, country := range countries {
-			m.lookup[country] = domain
+			// Normalize to match the uppercase ISO codes stored in the database.
+			// The Caddyfile path already uppercases; the JSON path does not.
+			cc := strings.ToUpper(strings.TrimSpace(country))
+			// A country in two domain blocks would route non-deterministically
+			// (map iteration order); reject it at load instead.
+			if existing, ok := m.lookup[cc]; ok && existing != domain {
+				return fmt.Errorf("geo module: country %q is mapped to both %q and %q; each country may appear in only one domain block", cc, existing, domain)
+			}
+			m.lookup[cc] = domain
 		}
 	}
 	if m.TarballURL == "" {
@@ -147,22 +164,41 @@ func (m *Module) Provision(ctx caddy.Context) (err error) {
 			zap.String("domain", domain),
 		)
 	}
-	m.service = &geoService{
-		TarballURL: m.TarballURL,
-		Logger:     ctx.Logger(m),
-		Interval:   time.Duration(m.UpdateInterval),
-		Timeout:    time.Duration(m.DownloadTimeout),
+	// Share (or create) one background updater per (url, interval, timeout).
+	m.serviceKey = fmt.Sprintf("%s|%s|%s", m.TarballURL,
+		time.Duration(m.UpdateInterval), time.Duration(m.DownloadTimeout))
+	svc, loaded, err := geoServices.LoadOrNew(m.serviceKey, func() (caddy.Destructor, error) {
+		s := &geoService{
+			TarballURL: m.TarballURL,
+			// Config-independent logger: the service outlives the module that
+			// created it (it is shared across reloads), so it must not hold a
+			// per-config logger whose writer can be closed out from under it.
+			Logger:   caddy.Log().Named(common.DirectiveGeo),
+			Interval: time.Duration(m.UpdateInterval),
+			Timeout:  time.Duration(m.DownloadTimeout),
+		}
+		s.Launch()
+		return s, nil
+	})
+	if err != nil {
+		return err
 	}
-	m.service.Launch()
+	m.service = svc.(*geoService)
+	m.logger.Info("geo module: using shared updater",
+		zap.String("service_key", m.serviceKey),
+		zap.Bool("reused_existing", loaded),
+	)
 	return nil
 }
 
 func (m *Module) Cleanup() error {
-	if m.service == nil {
+	if m.serviceKey == "" {
 		return nil
 	}
-	m.service.Cancel()
-	return nil
+	// Decrement the shared reference; the updater stops only when the last
+	// module using this key is cleaned up (UsagePool calls Destruct).
+	_, err := geoServices.Delete(m.serviceKey)
+	return err
 }
 
 var (
