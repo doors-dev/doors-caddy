@@ -48,6 +48,18 @@ func TestUnmarshalCaddyfile_RejectsInlineArg(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for inline argument")
 	}
+	// The inline-argument branch (d.NextArg() -> d.ArgErr()) must be exercised
+	// as its own path, distinct from the trailing-block check. d.ArgErr()
+	// reports the offending token, so pin that exact message and confirm the
+	// block-path message is NOT what fired here. If the inline-arg check were
+	// removed, control would fall through to the trailing d.Next() check and
+	// produce the "no arguments or block" message instead, failing this test.
+	if !strings.Contains(err.Error(), "wrong argument count or unexpected line ending after 'extra'") {
+		t.Errorf("expected inline-arg (ArgErr) message naming the offending token, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "no arguments or block") {
+		t.Errorf("inline-arg rejection took the trailing-block path instead of the ArgErr path: %v", err)
+	}
 }
 
 func TestGetUpstreams_WithUpstreams(t *testing.T) {
