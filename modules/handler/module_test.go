@@ -609,6 +609,22 @@ func TestUpstreamResolve_Collapses(t *testing.T) {
 // TestUpstreamResolve_FailureCollapses asserts concurrent callers hitting a
 // failing host share one lookup (negative cache) instead of serializing a
 // separate lookup each.
+// A null element in the JSON upstreams array must be a clean provisioning
+// error, not a nil-pointer panic during config load.
+func TestProvision_NullUpstream(t *testing.T) {
+	m := &Module{
+		Secret:    testSecret,
+		Upstreams: []*Upstream{nil},
+	}
+	err := m.Provision(caddy.Context{})
+	if err == nil {
+		t.Fatal("expected error for null upstream, got nil")
+	}
+	if !strings.Contains(err.Error(), "null") {
+		t.Errorf("expected 'null' in error, got: %v", err)
+	}
+}
+
 func TestUpstreamResolve_FailureCollapses(t *testing.T) {
 	var calls atomic.Int64
 	release := make(chan struct{})

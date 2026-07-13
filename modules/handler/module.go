@@ -58,6 +58,9 @@ func (m *Module) Provision(ctx caddy.Context) (err error) {
 	}
 	for i := range m.Upstreams {
 		upstream := m.Upstreams[i]
+		if upstream == nil {
+			return fmt.Errorf("upstreams[%d] is null", i)
+		}
 		if upstream.CIDR == "" {
 			return fmt.Errorf("upstreams[%d].cidr is required", i)
 		}
@@ -97,7 +100,7 @@ func (m *Module) Provision(ctx caddy.Context) (err error) {
 
 // resolveAll resolves every upstream host, skipping any that fail to resolve.
 // An empty result makes doors_upstreams return an error, which fails the request
-// closed (502) rather than routing it to a wrong or stale instance.
+// closed (503) rather than routing it to a wrong or stale instance.
 func (m *Module) resolveAll(ctx context.Context) []*reverseproxy.Upstream {
 	result := make([]*reverseproxy.Upstream, 0, len(m.Upstreams))
 	for _, u := range m.Upstreams {

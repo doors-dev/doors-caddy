@@ -117,7 +117,7 @@ func (m *Module) setCommonUpstreams(r *http.Request) {
 		)
 		up, err := upstream.Resolve(r.Context(), m.ttl, m.timeout, m.logger)
 		if err != nil {
-			// Fail closed: no upstream -> 502. Do not fall back to dialing the
+			// Fail closed: no upstream -> 503. Do not fall back to dialing the
 			// hostname, which would reuse stale pooled connections.
 			m.logger.Warn("doors handler: cookie upstream resolution failed",
 				zap.String("host", upstream.Host), zap.Error(err))

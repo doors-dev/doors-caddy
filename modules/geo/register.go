@@ -14,11 +14,10 @@ func Register() {
 		err := m.UnmarshalCaddyfile(h.Dispenser)
 		return &m, err
 	})
-	// Anchor before "redir": in Caddy's default directive order "redir" sits
-	// ahead of rewrite, handle, handle_path, route, respond, and reverse_proxy.
-	// Ordering doors_geo before "redir" guarantees its geo redirect runs before
-	// any terminating/redirect/routing handler can consume the request. Anchoring
-	// before "reverse_proxy" (the old behaviour) let those earlier terminal
-	// directives silently pre-empt the geo redirect.
-	httpcaddyfile.RegisterDirectiveOrder(common.DirectiveGeo, httpcaddyfile.Before, "redir")
+	// Anchor before "reverse_proxy": doors_geo is a match-less catch-all, so it
+	// runs just ahead of the upstream app but yields to explicitly-configured
+	// terminal directives (redir, handle, route, respond, basic_auth, ...) that
+	// order earlier. Those routes — health checks, auth, static responses — must
+	// win over a geo redirect; geo only redirects requests that reach it.
+	httpcaddyfile.RegisterDirectiveOrder(common.DirectiveGeo, httpcaddyfile.Before, "reverse_proxy")
 }

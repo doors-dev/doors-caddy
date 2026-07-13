@@ -117,6 +117,11 @@ func (m *Module) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 func (m *Module) Provision(ctx caddy.Context) (err error) {
 	m.lookup = make(map[string]string)
 	for domain, countries := range m.Redirects {
+		// The redirect target must be a bare hostname. A port in the key breaks
+		// the host comparison (loop guard) and produces a malformed target.
+		if strings.ContainsRune(domain, ':') {
+			return fmt.Errorf("geo module: redirect domain %q must be a bare hostname without a port", domain)
+		}
 		for _, country := range countries {
 			// Normalize to match the uppercase ISO codes stored in the database.
 			// The Caddyfile path already uppercases; the JSON path does not.

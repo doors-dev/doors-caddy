@@ -426,6 +426,26 @@ func TestGeoProvision_RejectsCountryCollision(t *testing.T) {
 	}
 }
 
+// A redirect domain key with a port must be rejected at config load, not
+// silently produce a redirect loop at request time.
+func TestGeoProvision_RejectsDomainWithPort(t *testing.T) {
+	srv := archiveServer(t)
+	defer srv.Close()
+
+	m := &Module{
+		TarballURL: srv.URL,
+		Redirects:  map[string][]string{"us.example.com:8443": {"US"}},
+	}
+	err := m.Provision(caddy.Context{})
+	if err == nil {
+		m.Cleanup()
+		t.Fatal("expected error for domain with port")
+	}
+	if !strings.Contains(err.Error(), "bare hostname") {
+		t.Errorf("expected 'bare hostname' error, got: %v", err)
+	}
+}
+
 // #16: modules with the same tarball URL and schedule share one background
 // service instead of each launching its own updater.
 func TestGeoProvision_SharesService(t *testing.T) {
