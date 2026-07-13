@@ -176,7 +176,11 @@ func (u *updater) update() error {
 	)
 	req, err := http.NewRequestWithContext(u.Ctx, http.MethodGet, u.TarballURL, nil)
 	if err != nil {
-		panic(err)
+		u.Logger.Error("geo updater: failed to build HTTP request",
+			zap.String("tarball_url", u.TarballURL),
+			zap.Error(err),
+		)
+		return lib.ErrorsJoin(errorRequest, err)
 	}
 	req.Header.Set("User-Agent", "doors-caddy/1.0")
 	if u.meta.ETag != "" {
@@ -330,5 +334,9 @@ func extractCountry(name string) (string, bool) {
 }
 
 func jitter(dur time.Duration) time.Duration {
-	return dur + time.Duration(rand.Int63n(int64(dur/5))) - dur/10
+	span := int64(dur / 5)
+	if span <= 0 {
+		return dur
+	}
+	return dur + time.Duration(rand.Int63n(span)) - dur/10
 }

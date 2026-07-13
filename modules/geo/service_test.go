@@ -485,6 +485,47 @@ func TestJitter(t *testing.T) {
 	}
 }
 
+func TestJitter_NonPositive(t *testing.T) {
+	tests := []struct {
+		name string
+		dur  time.Duration
+	}{
+		{"zero", 0},
+		{"negative", -time.Hour},
+		{"one ns", time.Nanosecond},
+		{"sub 5ns", 3 * time.Nanosecond},
+		{"exactly 4ns", 4 * time.Nanosecond},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Must not panic; when dur/5 <= 0 the value is returned unchanged.
+			got := jitter(tt.dur)
+			if got != tt.dur {
+				t.Errorf("jitter(%v) = %v, expected unchanged %v", tt.dur, got, tt.dur)
+			}
+		})
+	}
+}
+
+func TestUpdater_InvalidURL(t *testing.T) {
+	v4 := &atomic.Pointer[bart.Table[string]]{}
+	v6 := &atomic.Pointer[bart.Table[string]]{}
+	u := updater{
+		Ctx:        context.Background(),
+		TarballURL: "http://example.com/\x7f", // control byte -> NewRequest fails
+		V4:         v4,
+		V6:         v6,
+		Logger:     zap.NewNop(),
+		Interval:   time.Hour,
+		Timeout:    5 * time.Second,
+	}
+	// Previously panicked inside the goroutine; must now return an error.
+	err := u.update()
+	if err == nil {
+		t.Fatal("expected error for invalid tarball URL, got nil")
+	}
+}
+
 type ipverseTestFile struct {
 	V4 []string
 	V6 []string

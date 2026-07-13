@@ -221,6 +221,79 @@ func TestGeoProvision_CustomValues(t *testing.T) {
 	}
 }
 
+func TestGeoProvision_InvalidTarballURL(t *testing.T) {
+	m := &Module{
+		TarballURL: "not a url",
+		Redirects:  map[string][]string{"us.example.com": {"US"}},
+	}
+	err := m.Provision(caddy.Context{})
+	if err == nil {
+		t.Fatal("expected error for invalid tarball_url, got nil")
+	}
+	if !strings.Contains(err.Error(), "tarball_url") {
+		t.Errorf("expected 'tarball_url' error, got: %v", err)
+	}
+}
+
+func TestGeoProvision_NonHTTPTarballURL(t *testing.T) {
+	m := &Module{
+		TarballURL: "ftp://example.com/geo.tar.gz",
+		Redirects:  map[string][]string{"us.example.com": {"US"}},
+	}
+	err := m.Provision(caddy.Context{})
+	if err == nil {
+		t.Fatal("expected error for non-http(s) tarball_url, got nil")
+	}
+	if !strings.Contains(err.Error(), "tarball_url") {
+		t.Errorf("expected 'tarball_url' error, got: %v", err)
+	}
+}
+
+func TestGeoProvision_NegativeUpdateInterval(t *testing.T) {
+	m := &Module{
+		TarballURL:     "https://example.com/geo.tar.gz",
+		UpdateInterval: caddy.Duration(-time.Hour),
+		Redirects:      map[string][]string{"us.example.com": {"US"}},
+	}
+	err := m.Provision(caddy.Context{})
+	if err == nil {
+		t.Fatal("expected error for negative update_interval, got nil")
+	}
+	if !strings.Contains(err.Error(), "update_interval") {
+		t.Errorf("expected 'update_interval' error, got: %v", err)
+	}
+}
+
+func TestGeoProvision_BelowFloorUpdateInterval(t *testing.T) {
+	m := &Module{
+		TarballURL:     "https://example.com/geo.tar.gz",
+		UpdateInterval: caddy.Duration(30 * time.Second),
+		Redirects:      map[string][]string{"us.example.com": {"US"}},
+	}
+	err := m.Provision(caddy.Context{})
+	if err == nil {
+		t.Fatal("expected error for below-floor update_interval, got nil")
+	}
+	if !strings.Contains(err.Error(), "update_interval") {
+		t.Errorf("expected 'update_interval' error, got: %v", err)
+	}
+}
+
+func TestGeoProvision_NegativeDownloadTimeout(t *testing.T) {
+	m := &Module{
+		TarballURL:      "https://example.com/geo.tar.gz",
+		DownloadTimeout: caddy.Duration(-time.Second),
+		Redirects:       map[string][]string{"us.example.com": {"US"}},
+	}
+	err := m.Provision(caddy.Context{})
+	if err == nil {
+		t.Fatal("expected error for negative download_timeout, got nil")
+	}
+	if !strings.Contains(err.Error(), "download_timeout") {
+		t.Errorf("expected 'download_timeout' error, got: %v", err)
+	}
+}
+
 func TestDownloadAndLookup(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")

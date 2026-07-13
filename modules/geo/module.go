@@ -1,6 +1,8 @@
 package geo
 
 import (
+	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 
 const (
 	defaultTarballURL = "https://github.com/ipverse/geo-ip-blocks/archive/refs/heads/master.tar.gz"
+	minUpdateInterval = time.Minute
 )
 
 type Module struct {
@@ -105,8 +108,20 @@ func (m *Module) Provision(ctx caddy.Context) (err error) {
 	if m.TarballURL == "" {
 		m.TarballURL = defaultTarballURL
 	}
+	if u, err := url.ParseRequestURI(m.TarballURL); err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("geo module: invalid tarball_url %q: an absolute http/https URL is required", m.TarballURL)
+	}
+	if m.UpdateInterval < 0 {
+		return fmt.Errorf("geo module: update_interval must not be negative, got %v", time.Duration(m.UpdateInterval))
+	}
 	if m.UpdateInterval == 0 {
 		m.UpdateInterval = caddy.Duration(24 * time.Hour)
+	}
+	if time.Duration(m.UpdateInterval) < minUpdateInterval {
+		return fmt.Errorf("geo module: update_interval must be at least %v, got %v", minUpdateInterval, time.Duration(m.UpdateInterval))
+	}
+	if m.DownloadTimeout < 0 {
+		return fmt.Errorf("geo module: download_timeout must not be negative, got %v", time.Duration(m.DownloadTimeout))
 	}
 	if m.DownloadTimeout == 0 {
 		m.DownloadTimeout = caddy.Duration(30 * time.Second)
