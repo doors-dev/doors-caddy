@@ -287,3 +287,153 @@ func TestGeoHandler_PreservesPath(t *testing.T) {
 		t.Errorf("expected %q, got %q", expected, location)
 	}
 }
+
+func newGeoRequest(host string) *http.Request {
+	req := httptest.NewRequest("GET", "/path", nil)
+	req.RemoteAddr = "1.2.3.4:12345"
+	if host != "" {
+		req.Host = host
+	}
+	ctx := context.WithValue(req.Context(), caddyhttp.VarsCtxKey, make(map[string]any))
+	return req.WithContext(ctx)
+}
+
+// #14: an already-on-target host in different case must NOT redirect (loop guard).
+func TestGeoHandler_AlreadyOnDomain_CaseInsensitive(t *testing.T) {
+	m := Module{
+		logger:  zap.NewNop(),
+		service: fakeGeoServiceInstance(map[string]string{"1.2.3.0/24": "US"}, nil),
+		lookup:  map[string]string{"US": "us.example.com"},
+	}
+	req := newGeoRequest("US.Example.COM")
+	rr := httptest.NewRecorder()
+	next := &geoHandlerNext{}
+	if err := m.ServeHTTP(rr, req, next); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !next.called {
+		t.Error("case-different host is already on target; should pass through, not redirect")
+	}
+	if rr.Code == http.StatusTemporaryRedirect {
+		t.Errorf("unexpected redirect to %q", rr.Header().Get("Location"))
+	}
+}
+
+// #14: an already-on-target host with an explicit port must NOT redirect.
+func TestGeoHandler_AlreadyOnDomain_WithPort(t *testing.T) {
+	m := Module{
+		logger:  zap.NewNop(),
+		service: fakeGeoServiceInstance(map[string]string{"1.2.3.0/24": "US"}, nil),
+		lookup:  map[string]string{"US": "us.example.com"},
+	}
+	req := newGeoRequest("us.example.com:8443")
+	rr := httptest.NewRecorder()
+	next := &geoHandlerNext{}
+	if err := m.ServeHTTP(rr, req, next); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !next.called {
+		t.Error("host with port is already on target; should pass through, not loop")
+	}
+}
+
+// #14: when redirecting from a non-standard port, the target keeps the port.
+func TestGeoHandler_RedirectPreservesPort(t *testing.T) {
+	m := Module{
+		logger:  zap.NewNop(),
+		service: fakeGeoServiceInstance(map[string]string{"1.2.3.0/24": "US"}, nil),
+		lookup:  map[string]string{"US": "us.example.com"},
+	}
+	req := newGeoRequest("origin.example.com:8443")
+	req.TLS = &tls.ConnectionState{}
+	rr := httptest.NewRecorder()
+	if err := m.ServeHTTP(rr, req, &geoHandlerNext{}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := rr.Header().Get("Location"); got != "https://us.example.com:8443/path" {
+		t.Errorf("expected port preserved in target, got %q", got)
+	}
+}
+
+// The /~/ system-path prefix short-circuits straight to next before any
+// country lookup or redirect, even for an IP the DB would otherwise redirect
+// and a host that is not the target. Fails if the /~/ guard is removed.
+func TestGeoHandler_SystemPathSkip(t *testing.T) {
+	m := Module{
+		logger:  zap.NewNop(),
+		service: fakeGeoServiceInstance(map[string]string{"1.2.3.0/24": "US"}, nil),
+		lookup:  map[string]string{"US": "us.example.com"},
+	}
+	req := httptest.NewRequest("GET", "/~/sometoken/x", nil)
+	req.RemoteAddr = "1.2.3.4:12345"
+	req.Host = "origin.example.com"
+	req.TLS = &tls.ConnectionState{}
+	ctx := context.WithValue(req.Context(), caddyhttp.VarsCtxKey, make(map[string]any))
+	req = req.WithContext(ctx)
+
+	rr := httptest.NewRecorder()
+	next := &geoHandlerNext{}
+	if err := m.ServeHTTP(rr, req, next); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !next.called {
+		t.Error("system /~/ path must pass through to next")
+	}
+	if rr.Code == http.StatusTemporaryRedirect {
+		t.Errorf("system path must not redirect, got status %d", rr.Code)
+	}
+	if loc := rr.Header().Get("Location"); loc != "" {
+		t.Errorf("system path must not write a Location header, got %q", loc)
+	}
+}
+
+// Non-GET requests pass through untouched; only GET navigations are redirected.
+// Same redirectable DB/host as above, but a POST must not redirect. Fails if the
+// method guard is removed.
+func TestGeoHandler_NonGETPassthrough(t *testing.T) {
+	m := Module{
+		logger:  zap.NewNop(),
+		service: fakeGeoServiceInstance(map[string]string{"1.2.3.0/24": "US"}, nil),
+		lookup:  map[string]string{"US": "us.example.com"},
+	}
+	req := httptest.NewRequest("POST", "/some/path", nil)
+	req.RemoteAddr = "1.2.3.4:12345"
+	req.Host = "origin.example.com"
+	req.TLS = &tls.ConnectionState{}
+	ctx := context.WithValue(req.Context(), caddyhttp.VarsCtxKey, make(map[string]any))
+	req = req.WithContext(ctx)
+
+	rr := httptest.NewRecorder()
+	next := &geoHandlerNext{}
+	if err := m.ServeHTTP(rr, req, next); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !next.called {
+		t.Error("non-GET request must pass through to next")
+	}
+	if rr.Code == http.StatusTemporaryRedirect {
+		t.Errorf("non-GET request must not redirect, got status %d", rr.Code)
+	}
+	if loc := rr.Header().Get("Location"); loc != "" {
+		t.Errorf("non-GET request must not write a Location header, got %q", loc)
+	}
+}
+
+// #15: behind a TLS-terminating proxy (no r.TLS) X-Forwarded-Proto=https must
+// keep the redirect on https, not downgrade.
+func TestGeoHandler_ForwardedProtoHTTPS(t *testing.T) {
+	m := Module{
+		logger:  zap.NewNop(),
+		service: fakeGeoServiceInstance(map[string]string{"1.2.3.0/24": "US"}, nil),
+		lookup:  map[string]string{"US": "us.example.com"},
+	}
+	req := newGeoRequest("origin.example.com")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rr := httptest.NewRecorder()
+	if err := m.ServeHTTP(rr, req, &geoHandlerNext{}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := rr.Header().Get("Location"); !strings.HasPrefix(got, "https://") {
+		t.Errorf("expected https redirect via X-Forwarded-Proto, got %q", got)
+	}
+}

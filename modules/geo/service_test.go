@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -120,19 +122,61 @@ func TestParseTarball_SkipsNonJSON(t *testing.T) {
 	}
 }
 
+// The `if hdr.FileInfo().IsDir()` guard must skip a *directory* entry whose
+// cleaned path WOULD satisfy extractCountry if it were a file (country/xx/xx.json).
+// The helpers' own dir entries (country/xx/) are already rejected by extractCountry
+// (len<4), so they never exercise this branch; this test builds a dir at the full
+// country/us/us.json path so ONLY the IsDir guard can skip it. A genuine GB file
+// after it proves parsing continued past the dir without error or corruption.
+// If the IsDir guard is removed, the dir entry reaches the JSON decoder with an
+// empty body and parseTarball returns an error, failing this test.
 func TestParseTarball_SkipsDirs(t *testing.T) {
-	data := makeIPverseTarGzWithExtra(t, map[string]ipverseTestFile{
-		"us": {V4: []string{"1.2.3.0/24"}},
-	}, map[string]string{})
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+
+	// Directory entry whose cleaned path matches the country/xx/xx.json pattern.
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "pack-ddd444/country/us/us.json/",
+		Typeflag: tar.TypeDir,
+		Mode:     0755,
+	}); err != nil {
+		t.Fatalf("write dir header: %v", err)
+	}
+
+	// A genuine country file following the dir, so the table is non-empty.
+	body := `{"countryCode":"GB","prefixes":{"ipv4":["10.0.0.0/8"],"ipv6":[]}}`
+	if err := tw.WriteHeader(&tar.Header{
+		Name: "pack-ddd444/country/gb/gb.json",
+		Size: int64(len(body)),
+		Mode: 0644,
+	}); err != nil {
+		t.Fatalf("write file header: %v", err)
+	}
+	if _, err := tw.Write([]byte(body)); err != nil {
+		t.Fatalf("write file body: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar writer: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("close gzip writer: %v", err)
+	}
+
 	v4 := new(bart.Table[string])
 	v6 := new(bart.Table[string])
-	err := parseTarball(data, v4, v6)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if err := parseTarball(buf.Bytes(), v4, v6); err != nil {
+		t.Fatalf("directory entry must be skipped without error, got: %v", err)
 	}
-	_, found := v4.Lookup(netip.MustParseAddr("1.2.3.4"))
-	if !found {
-		t.Error("expected US to be loaded despite directory entries")
+
+	// The GB file after the dir entry must still parse (the dir didn't corrupt the stream).
+	country, found := v4.Lookup(netip.MustParseAddr("10.0.0.1"))
+	if !found || country != "GB" {
+		t.Errorf("expected GB from the file after the dir entry, got %q (found=%v)", country, found)
+	}
+	// The us.json *directory* must not have produced a US entry.
+	if _, found := v4.Lookup(netip.MustParseAddr("1.2.3.4")); found {
+		t.Error("directory entry must not create a lookup entry")
 	}
 }
 
@@ -225,23 +269,19 @@ func TestRetry_CapsAt1Hour(t *testing.T) {
 	if delay > maxWithJitter {
 		t.Errorf("retry should be capped at ~1h (+10%% jitter), got %v", delay)
 	}
-}
-
-func TestRetry_JitterBounds(t *testing.T) {
-	u := updater{failures: 0}
-	baseDelay := retryMin
-	delay := u.retry()
-
-	minExpected := baseDelay - baseDelay/10
-	maxExpected := baseDelay + baseDelay/5
-
-	if delay < minExpected {
-		t.Errorf("jitter too low: %v < %v", delay, minExpected)
-	}
-	if delay > maxExpected {
-		t.Errorf("jitter too high: %v > %v", delay, maxExpected)
+	// Lower bound: after many failures the cap must stay near retryMax. Without
+	// this a mutation that caps too LOW (e.g. returns retryMin) would pass the
+	// upper-bound check while silently under-delaying.
+	minWithJitter := retryMax - retryMax/10
+	if delay < minWithJitter {
+		t.Errorf("capped retry should stay near 1h (-10%% jitter), got %v", delay)
 	}
 }
+
+// (Removed TestRetry_JitterBounds: it re-tested jitter(retryMin) on the first
+// retry with looser bounds than TestRetry_ExponentialBackoff's first step, which
+// already pins that exact value; the jitter function itself is covered by
+// TestJitter. It added no distinct coverage.)
 
 func TestWait_ResetsFailures(t *testing.T) {
 	u := updater{failures: 5, Interval: time.Hour}
@@ -442,7 +482,28 @@ func TestUpdater_BodySizeLimit(t *testing.T) {
 	}
 	err := u.update()
 	if err == nil {
-		t.Fatal("expected error for oversized body (truncated to non-gzip)")
+		t.Fatal("expected explicit error for oversized body, got nil")
+	}
+	if !errors.Is(err, errorRequest) {
+		t.Errorf("expected errorRequest (size limit), got %v", err)
+	}
+}
+
+// #17: cappedReader bounds decompressed bytes, surfacing a bomb as an error
+// rather than truncating silently or allocating without limit.
+func TestCappedReader(t *testing.T) {
+	src := bytes.Repeat([]byte("x"), 100)
+
+	out, err := io.ReadAll(&cappedReader{r: bytes.NewReader(src), n: 200})
+	if err != nil {
+		t.Fatalf("under cap: unexpected error: %v", err)
+	}
+	if len(out) != 100 {
+		t.Errorf("under cap: expected 100 bytes, got %d", len(out))
+	}
+
+	if _, err := io.ReadAll(&cappedReader{r: bytes.NewReader(src), n: 50}); !errors.Is(err, errTooLarge) {
+		t.Errorf("over cap: expected errTooLarge, got %v", err)
 	}
 }
 
@@ -482,6 +543,47 @@ func TestJitter(t *testing.T) {
 		if result < base-base/10 || result > base+base/5 {
 			t.Errorf("jitter(%v) = %v out of acceptable bounds", base, result)
 		}
+	}
+}
+
+func TestJitter_NonPositive(t *testing.T) {
+	tests := []struct {
+		name string
+		dur  time.Duration
+	}{
+		{"zero", 0},
+		{"negative", -time.Hour},
+		{"one ns", time.Nanosecond},
+		{"sub 5ns", 3 * time.Nanosecond},
+		{"exactly 4ns", 4 * time.Nanosecond},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Must not panic; when dur/5 <= 0 the value is returned unchanged.
+			got := jitter(tt.dur)
+			if got != tt.dur {
+				t.Errorf("jitter(%v) = %v, expected unchanged %v", tt.dur, got, tt.dur)
+			}
+		})
+	}
+}
+
+func TestUpdater_InvalidURL(t *testing.T) {
+	v4 := &atomic.Pointer[bart.Table[string]]{}
+	v6 := &atomic.Pointer[bart.Table[string]]{}
+	u := updater{
+		Ctx:        context.Background(),
+		TarballURL: "http://example.com/\x7f", // control byte -> NewRequest fails
+		V4:         v4,
+		V6:         v6,
+		Logger:     zap.NewNop(),
+		Interval:   time.Hour,
+		Timeout:    5 * time.Second,
+	}
+	// Previously panicked inside the goroutine; must now return an error.
+	err := u.update()
+	if err == nil {
+		t.Fatal("expected error for invalid tarball URL, got nil")
 	}
 }
 

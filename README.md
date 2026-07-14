@@ -135,7 +135,7 @@ upstreams from the request context populated by `doors_handler`.
                                 },
                                 {
                                     "handler": "reverse_proxy",
-                                    "upstreams": {
+                                    "dynamic_upstreams": {
                                         "source": "doors_upstreams"
                                     }
                                 }
@@ -238,18 +238,22 @@ to old pods.
 
 **Normal requests, multiple upstreams**. `doors_handler` reads the
 `upstream` cookie (encrypted pod IP, set by Doors via
-`ServerIDCookieName`). It matches the IP against upstream CIDRs to store
-the matching server's host, keeping the session on the same server. No
-cookie means a new session — all upstream hosts are stored and Caddy's
-load-balancing policy selects one.
+`ServerIDCookieName`). It matches the IP against upstream CIDRs and stores
+that server's resolved pod IP, keeping the session on the same server. No
+cookie means a new session — every upstream is resolved to a pod IP and
+stored, and Caddy's load-balancing policy selects one.
 
 ### DNS and connection pooling
 
-For normal requests, `doors_handler` resolves the Service DNS to pod IPs
-via `net.LookupHost` and passes a raw IP to Caddy. System requests
-(`/~/*`) contain an encrypted pod IP — they bypass DNS entirely. Go's
-HTTP connection pool is keyed by `host:port`, so raw IPs give each pod a
-distinct pool key — idle connections to old pods are not reused.
+For normal requests, `doors_handler` resolves the Service DNS to a pod IP
+and passes the raw IP to Caddy. Resolutions are cached for a few seconds
+and coalesced, so a burst of requests triggers at most one lookup per
+host; if resolution fails the request fails closed (no upstream, `503`)
+rather than falling back to the hostname, which would reuse stale pooled
+connections. System requests (`/~/*`) carry an encrypted pod IP and
+bypass DNS entirely. Go's HTTP connection pool is keyed by `host:port`,
+so raw IPs give each pod a distinct pool key — idle connections to old
+pods are not reused.
 
 The Kubernetes Service **must be headless** (`clusterIP: None`). With
 a standard ClusterIP, kube-proxy keeps existing TCP connections pinned
@@ -295,13 +299,16 @@ custom URL). The archive contains per-country JSON files with IPv4 and IPv6
 prefixes. Both tables are populated and swapped in atomically on each
 successful download, so lookups never block.
 
-- **Update interval**: 24 h by default, configurable with `update_interval`.
+- **Update interval**: 24 h by default, configurable with `update_interval`
+  (minimum 1 m; smaller values are rejected at config load).
 - **Conditional requests**: `ETag` and `If-Modified-Since` avoid re‑fetching
   unchanged data (HTTP 304).
 - **Exponential backoff**: on failure, retries start at 30 s and cap at 1 h,
   with jitter (±10 %) added to every wait.
 - **Download timeout**: HTTP client timeout, 30 s default (`download_timeout`).
-- **Max body size**: response body is capped at 32 MiB.
+- **Size caps**: the compressed download is capped at 32 MiB and the
+  decompressed archive at 512 MiB; exceeding either fails the update (and
+  retries) rather than loading a partial database.
 
 ### Request handling
 
@@ -315,8 +322,12 @@ On each request:
    [ISO 3166-1 alpha-2](https://en.wikipedia.org/wiki/ISO_3166-1_alpha-2)
    country code.
 4. Look up the country code in the redirect map configured in the Caddyfile.
-   If found and the current host does not already match, issue a
-   `307 Temporary Redirect` to `https://<target-domain>/<path>`.
+   If found and the current host does not already match (compared
+   case-insensitively, ignoring any port), issue a `307 Temporary
+   Redirect` to `<target-domain>`, preserving the path, query, and request
+   port. The scheme is `https` unless the request arrived over plain HTTP
+   (honoring `X-Forwarded-Proto`), so redirects are never downgraded behind
+   a TLS-terminating proxy.
 
 If the visitor is already on the target domain (the current host matches
 the redirect domain), no redirect is performed — the request passes through,
@@ -328,9 +339,9 @@ country, the request passes through to the next handler unchanged.
 
 All country codes that should redirect must be **explicitly** listed.
 There is no catch-all redirect — visitors from uncovered countries stay
-on the current host (pass through). Country codes must not overlap across domains (behaviour is
-undefined). For correct routing every country you care about must appear
-in exactly one domain block.
+on the current host (pass through). A country code listed in more than one
+domain block is rejected at config load, so every country you care about
+must appear in exactly one domain block.
 
 ### Caddyfile
 
@@ -382,7 +393,7 @@ country codes — one or more per line.
 | Directive | Default | Description |
 |---|---|---|
 | `tarball_url` | `https://github.com/ipverse/geo-ip-blocks/archive/refs/heads/master.tar.gz` | URL for the geo-ip-blocks tarball |
-| `update_interval` | `24h` | Interval between database downloads |
+| `update_interval` | `24h` | Interval between database downloads (minimum `1m`) |
 | `download_timeout` | `30s` | HTTP client timeout for downloads |
 | `<domain>` | (required — at least one) | Target domain; block contains country codes to redirect |
 

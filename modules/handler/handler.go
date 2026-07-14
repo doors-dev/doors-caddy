@@ -36,7 +36,8 @@ func (m *Module) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 func (m *Module) setSystemUpstreams(token string, r *http.Request) bool {
 	ip, err := m.cipher.Decode(token)
 	if err != nil {
-		m.logger.Warn("doors handler: failed to decode system token",
+		// Bad tokens are attacker-triggerable; Debug avoids a log flood.
+		m.logger.Debug("doors handler: failed to decode system token",
 			zap.Error(err),
 			zap.String("method", r.Method),
 			zap.String("path", r.URL.Path),
@@ -64,7 +65,7 @@ func (m *Module) setSystemUpstreams(token string, r *http.Request) bool {
 		}})
 		return true
 	}
-	m.logger.Warn("doors handler: no CIDR match for system request",
+	m.logger.Debug("doors handler: no CIDR match for system request",
 		zap.String("ip", ip.String()),
 		zap.String("method", r.Method),
 		zap.String("path", r.URL.Path),
@@ -78,18 +79,19 @@ func (m *Module) setCommonUpstreams(r *http.Request) {
 			zap.String("host", m.Upstreams[0].Host),
 			zap.Int("port", m.Upstreams[0].Port),
 		)
-		common.SetUpstreams(r, m.Resolve())
+		common.SetUpstreams(r, m.resolveAll(r.Context()))
 		return
 	}
 	token, ok := tokenFromCookie(m.CookieName, r)
 	if !ok {
 		m.logger.Debug("doors handler: no cookie, using all upstreams")
-		common.SetUpstreams(r, m.Resolve())
+		common.SetUpstreams(r, m.resolveAll(r.Context()))
 		return
 	}
 	ip, err := m.cipher.Decode(token)
 	if err != nil {
-		m.logger.Warn("doors handler: failed to decode cookie token",
+		// Stale/forged cookies are attacker-triggerable; Debug avoids a flood.
+		m.logger.Debug("doors handler: failed to decode cookie token",
 			zap.Error(err),
 			zap.String("cookie_name", m.CookieName),
 			zap.String("method", r.Method),
@@ -97,7 +99,7 @@ func (m *Module) setCommonUpstreams(r *http.Request) {
 			zap.String("host", r.Host),
 			zap.String("remote_addr", r.RemoteAddr),
 		)
-		common.SetUpstreams(r, m.Resolve())
+		common.SetUpstreams(r, m.resolveAll(r.Context()))
 		return
 	}
 	m.logger.Debug("doors handler: cookie token decoded",
@@ -113,14 +115,23 @@ func (m *Module) setCommonUpstreams(r *http.Request) {
 			zap.String("cidr", upstream.CIDR),
 			zap.String("host", upstream.Host),
 		)
-		common.SetUpstreams(r, []*reverseproxy.Upstream{upstream.Resolve(m.logger)})
+		up, err := upstream.Resolve(r.Context(), m.ttl, m.timeout, m.logger)
+		if err != nil {
+			// Fail closed: no upstream -> 503. Do not fall back to dialing the
+			// hostname, which would reuse stale pooled connections.
+			m.logger.Warn("doors handler: cookie upstream resolution failed",
+				zap.String("host", upstream.Host), zap.Error(err))
+			common.SetUpstreams(r, nil)
+			return
+		}
+		common.SetUpstreams(r, []*reverseproxy.Upstream{up})
 		return
 	}
-	m.logger.Warn("doors handler: no CIDR match for cookie token, using all upstreams",
+	m.logger.Debug("doors handler: no CIDR match for cookie token, using all upstreams",
 		zap.String("ip", ip.String()),
 		zap.String("cookie_name", m.CookieName),
 		zap.String("method", r.Method),
 		zap.String("path", r.URL.Path),
 	)
-	common.SetUpstreams(r, m.Resolve())
+	common.SetUpstreams(r, m.resolveAll(r.Context()))
 }

@@ -23,6 +23,12 @@ func (m *Module) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	if d.NextArg() {
 		return d.ArgErr()
 	}
+	// doors_upstreams is configuration-free: it only reads what doors_handler
+	// wrote to the request context. Reject any trailing tokens (e.g. a block),
+	// which would otherwise be silently ignored.
+	if d.Next() {
+		return d.Errf("doors_upstreams takes no arguments or block, got %q", d.Val())
+	}
 	return nil
 }
 

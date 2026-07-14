@@ -1,12 +1,18 @@
 package handler
 
 import (
+	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
@@ -14,12 +20,20 @@ import (
 	"go.uber.org/zap/zaptest"
 )
 
+// stubLookup replaces the package DNS resolver for the duration of a test.
+func stubLookup(t *testing.T, fn func(ctx context.Context, network, host string) ([]netip.Addr, error)) {
+	t.Helper()
+	prev := lookupIP
+	lookupIP = fn
+	t.Cleanup(func() { lookupIP = prev })
+}
+
 var testSecret = base64.StdEncoding.EncodeToString([]byte("16-byte-key-here"))
 
 func validModule() *Module {
 	return &Module{
 		Secret: testSecret,
-		Upstreams: []Upstream{
+		Upstreams: []*Upstream{
 			{CIDR: "10.0.0.0/24", Host: "app.example.com", Port: 8080},
 		},
 	}
@@ -56,7 +70,7 @@ func TestProvision_NoUpstreams(t *testing.T) {
 func TestProvision_MultiUpstream_NoCookie(t *testing.T) {
 	m := &Module{
 		Secret: testSecret,
-		Upstreams: []Upstream{
+		Upstreams: []*Upstream{
 			{CIDR: "10.0.0.0/24", Host: "app1.example.com", Port: 8080},
 			{CIDR: "10.0.1.0/24", Host: "app2.example.com", Port: 8080},
 		},
@@ -263,145 +277,408 @@ func TestUnmarshalCaddyfile_InvalidPort(t *testing.T) {
 	}
 }
 
-func TestUpstreamResolve_Localhost(t *testing.T) {
-	u := &Upstream{Host: "localhost", Port: 8080}
-	logger := zap.NewNop()
-	result := u.Resolve(logger)
-	if result == nil {
-		t.Fatal("expected non-nil result")
+func TestUnmarshalCaddyfile_CookieName(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`doors_handler {
+	secret c2VjcmV0
+	cookie_name upstream
+	upstream {
+		pod_cidr 10.0.0.0/24
+		host app.example.com
+		upstream_port 8080
 	}
-	expectedPort := strconv.Itoa(u.Port)
-	if !strings.HasSuffix(result.Dial, ":"+expectedPort) {
-		t.Errorf("Dial should end with :%s, got %q", expectedPort, result.Dial)
-	}
-	host, _, err := net.SplitHostPort(result.Dial)
+}`)
+	var m Module
+	err := m.UnmarshalCaddyfile(d)
 	if err != nil {
-		t.Fatalf("failed to parse Dial %q: %v", result.Dial, err)
+		t.Fatalf("unexpected error: %v", err)
 	}
-	if host != "127.0.0.1" && host != "::1" {
-		t.Errorf("expected resolved IP to be 127.0.0.1 or ::1, got %q", host)
-	}
-}
-
-func TestUpstreamResolve_FailedFallback(t *testing.T) {
-	u := &Upstream{Host: "this-host-cannot-exist-.invalid", Port: 9090}
-	logger := zaptest.NewLogger(t)
-	result := u.Resolve(logger)
-	if result == nil {
-		t.Fatal("expected non-nil result (fallback)")
-	}
-	expectedDial := net.JoinHostPort(u.Host, strconv.Itoa(u.Port))
-	if result.Dial != expectedDial {
-		t.Errorf("expected fallback dial %q, got %q", expectedDial, result.Dial)
+	if m.CookieName != "upstream" {
+		t.Errorf("expected cookie_name upstream, got %q", m.CookieName)
 	}
 }
 
-func TestModuleResolve_SingleUpstream(t *testing.T) {
+func TestUnmarshalCaddyfile_CookieNameMissingArg(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`doors_handler {
+	cookie_name
+}`)
+	var m Module
+	err := m.UnmarshalCaddyfile(d)
+	if err == nil {
+		t.Fatal("expected error for missing cookie_name argument")
+	}
+}
+
+// TestUnmarshalCaddyfile_ReadmeMultiUpstream parses the README's multi-upstream
+// Caddyfile example (secret + cookie_name + two non-overlapping upstream blocks)
+// end to end: it must parse AND provision without error.
+func TestUnmarshalCaddyfile_ReadmeMultiUpstream(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`doors_handler {
+	secret ` + testSecret + `
+	cookie_name upstream
+	upstream {
+		pod_cidr 10.0.1.0/24
+		host svc.namespace.svc.cluster.local
+		upstream_port 8080
+	}
+	upstream {
+		pod_cidr 10.0.2.0/24
+		host svc-2.namespace.svc.cluster.local
+		upstream_port 8080
+	}
+}`)
+	var m Module
+	if err := m.UnmarshalCaddyfile(d); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if err := m.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("provision: %v", err)
+	}
+	if len(m.Upstreams) != 2 {
+		t.Fatalf("expected 2 upstreams, got %d", len(m.Upstreams))
+	}
+	if m.CookieName != "upstream" {
+		t.Errorf("expected cookie_name upstream, got %q", m.CookieName)
+	}
+}
+
+func TestUnmarshalCaddyfile_DuplicateSecret(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`doors_handler {
+	secret c2VjcmV0
+	secret othervalue
+}`)
+	var m Module
+	err := m.UnmarshalCaddyfile(d)
+	if err == nil || !strings.Contains(err.Error(), "duplicate subdirective") {
+		t.Errorf("expected 'duplicate subdirective', got: %v", err)
+	}
+}
+
+func TestUnmarshalCaddyfile_DuplicateCookieName(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`doors_handler {
+	cookie_name a
+	cookie_name b
+}`)
+	var m Module
+	err := m.UnmarshalCaddyfile(d)
+	if err == nil || !strings.Contains(err.Error(), "duplicate subdirective") {
+		t.Errorf("expected 'duplicate subdirective', got: %v", err)
+	}
+}
+
+func TestUnmarshalCaddyfile_DuplicateUpstreamSub(t *testing.T) {
+	tests := []struct {
+		name  string
+		block string
+	}{
+		{"pod_cidr", `pod_cidr 10.0.0.0/24
+		pod_cidr 10.0.1.0/24
+		host app.example.com
+		upstream_port 8080`},
+		{"host", `pod_cidr 10.0.0.0/24
+		host app1.example.com
+		host app2.example.com
+		upstream_port 8080`},
+		{"upstream_port", `pod_cidr 10.0.0.0/24
+		host app.example.com
+		upstream_port 8080
+		upstream_port 8081`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := caddyfile.NewTestDispenser(`doors_handler {
+	upstream {
+		` + tt.block + `
+	}
+}`)
+			var m Module
+			err := m.UnmarshalCaddyfile(d)
+			if err == nil || !strings.Contains(err.Error(), "duplicate upstream subdirective") {
+				t.Errorf("expected 'duplicate upstream subdirective', got: %v", err)
+			}
+		})
+	}
+}
+
+func TestProvision_OverlappingCIDR(t *testing.T) {
+	tests := []struct {
+		name         string
+		cidrA, cidrB string
+	}{
+		{"identical", "10.0.0.0/24", "10.0.0.0/24"},
+		{"subset", "10.0.0.0/24", "10.0.0.0/25"},
+		{"superset", "10.0.0.0/25", "10.0.0.0/24"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := &Module{
+				Secret:     testSecret,
+				CookieName: "upstream",
+				Upstreams: []*Upstream{
+					{CIDR: tt.cidrA, Host: "app1.example.com", Port: 8080},
+					{CIDR: tt.cidrB, Host: "app2.example.com", Port: 8081},
+				},
+			}
+			err := m.Provision(caddy.Context{})
+			if err == nil || !strings.Contains(err.Error(), "overlap") {
+				t.Errorf("expected overlap error, got: %v", err)
+			}
+		})
+	}
+}
+
+func TestProvision_NonOverlappingCIDR(t *testing.T) {
 	m := &Module{
-		logger: zap.NewNop(),
-		Upstreams: []Upstream{
-			{Host: "localhost", Port: 8080},
+		Secret:     testSecret,
+		CookieName: "upstream",
+		Upstreams: []*Upstream{
+			{CIDR: "10.0.1.0/24", Host: "app1.example.com", Port: 8080},
+			{CIDR: "10.0.2.0/24", Host: "app2.example.com", Port: 8081},
 		},
 	}
-	results := m.Resolve()
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(results))
-	}
-	host, _, err := net.SplitHostPort(results[0].Dial)
-	if err != nil {
-		t.Fatalf("failed to parse Dial: %v", err)
-	}
-	if host != "127.0.0.1" && host != "::1" {
-		t.Errorf("expected resolved IP to be 127.0.0.1 or ::1, got %q", host)
+	if err := m.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("unexpected error for non-overlapping CIDRs: %v", err)
 	}
 }
 
-func TestModuleResolve_MultipleUpstreams(t *testing.T) {
-	m := &Module{
-		logger: zap.NewNop(),
-		Upstreams: []Upstream{
-			{Host: "localhost", Port: 8080},
-			{Host: "this-host-cannot-exist-.invalid", Port: 9090},
-		},
+func staticLookup(addrs ...string) func(context.Context, string, string) ([]netip.Addr, error) {
+	ips := make([]netip.Addr, len(addrs))
+	for i, a := range addrs {
+		ips[i] = netip.MustParseAddr(a)
 	}
-	results := m.Resolve()
-	if len(results) != 2 {
-		t.Fatalf("expected 2 results, got %d", len(results))
+	return func(context.Context, string, string) ([]netip.Addr, error) { return ips, nil }
+}
+
+func TestUpstreamResolve_ResolvesToIP(t *testing.T) {
+	stubLookup(t, staticLookup("10.0.0.7"))
+	u := &Upstream{Host: "app.example.com", Port: 8080}
+	result, err := u.Resolve(context.Background(), dnsTTL, dnsTimeout, zap.NewNop())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	for i, upstream := range results {
-		if upstream == nil {
-			t.Errorf("result[%d] is nil", i)
-			continue
-		}
-		if upstream.Dial == "" {
-			t.Errorf("result[%d].Dial is empty", i)
-		}
+	if result.Dial != "10.0.0.7:8080" {
+		t.Errorf("expected Dial 10.0.0.7:8080, got %q", result.Dial)
 	}
 }
 
 func TestUpstreamResolve_PortPreserved(t *testing.T) {
-	ports := []int{80, 443, 3000, 65535}
-	for _, port := range ports {
+	stubLookup(t, staticLookup("10.0.0.7"))
+	for _, port := range []int{80, 443, 3000, 65535} {
 		t.Run(fmt.Sprintf("port_%d", port), func(t *testing.T) {
-			u := &Upstream{Host: "localhost", Port: port}
-			logger := zap.NewNop()
-			result := u.Resolve(logger)
-			_, portStr, err := net.SplitHostPort(result.Dial)
+			u := &Upstream{Host: "app.example.com", Port: port}
+			result, err := u.Resolve(context.Background(), dnsTTL, dnsTimeout, zap.NewNop())
 			if err != nil {
-				t.Fatalf("failed to parse Dial %q: %v", result.Dial, err)
+				t.Fatalf("unexpected error: %v", err)
 			}
-			if portStr != strconv.Itoa(port) {
+			if _, portStr, _ := net.SplitHostPort(result.Dial); portStr != strconv.Itoa(port) {
 				t.Errorf("expected port %d, got %s", port, portStr)
 			}
 		})
 	}
 }
 
-func TestUpstreamResolve_ResolvesToIP(t *testing.T) {
-	u := &Upstream{Host: "localhost", Port: 8080}
-	result := u.Resolve(zap.NewNop())
-
-	host, _, err := net.SplitHostPort(result.Dial)
+// TestUpstreamResolve_Unmap ensures an IPv4-mapped IPv6 result becomes a plain
+// IPv4 dial string, not the bracketed ::ffff: form.
+func TestUpstreamResolve_Unmap(t *testing.T) {
+	stubLookup(t, staticLookup("::ffff:10.0.0.9"))
+	u := &Upstream{Host: "app.example.com", Port: 8080}
+	result, err := u.Resolve(context.Background(), dnsTTL, dnsTimeout, zap.NewNop())
 	if err != nil {
-		t.Fatalf("Dial %q is not a valid host:port: %v", result.Dial, err)
+		t.Fatalf("unexpected error: %v", err)
 	}
-	if ip := net.ParseIP(host); ip == nil {
-		t.Errorf("resolved host %q is not a valid IP — resolution did not happen", host)
+	if result.Dial != "10.0.0.9:8080" {
+		t.Errorf("expected unmapped 10.0.0.9:8080, got %q", result.Dial)
 	}
 }
 
-func TestUpstreamResolve_DialNotHostname(t *testing.T) {
-	u := &Upstream{Host: "localhost", Port: 8080}
-	result := u.Resolve(zap.NewNop())
-
-	wrongDial := net.JoinHostPort(u.Host, strconv.Itoa(u.Port))
-	if result.Dial == wrongDial {
-		t.Errorf("Dial %q equals hostname-based fallback — resolution did not happen", result.Dial)
+// TestUpstreamResolve_Caches asserts a second call within the TTL reuses the
+// cached address instead of performing a second lookup.
+func TestUpstreamResolve_Caches(t *testing.T) {
+	var calls atomic.Int64
+	stubLookup(t, func(context.Context, string, string) ([]netip.Addr, error) {
+		calls.Add(1)
+		return []netip.Addr{netip.MustParseAddr("10.0.0.7")}, nil
+	})
+	u := &Upstream{Host: "app.example.com", Port: 8080}
+	for i := 0; i < 5; i++ {
+		if _, err := u.Resolve(context.Background(), time.Minute, dnsTimeout, zap.NewNop()); err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("expected 1 DNS lookup across 5 cached calls, got %d", got)
 	}
 }
 
-func TestUpstreamResolve_EachCallFresh(t *testing.T) {
-	u := &Upstream{Host: "localhost", Port: 8080}
-	logger := zap.NewNop()
-	r1 := u.Resolve(logger)
-	r2 := u.Resolve(logger)
+// TestUpstreamResolve_Stale asserts an expired entry triggers a fresh lookup.
+func TestUpstreamResolve_Stale(t *testing.T) {
+	var calls atomic.Int64
+	stubLookup(t, func(context.Context, string, string) ([]netip.Addr, error) {
+		calls.Add(1)
+		return []netip.Addr{netip.MustParseAddr("10.0.0.7")}, nil
+	})
+	u := &Upstream{Host: "app.example.com", Port: 8080}
+	// ttl 0: every call is stale.
+	for i := 0; i < 3; i++ {
+		if _, err := u.Resolve(context.Background(), 0, dnsTimeout, zap.NewNop()); err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+	}
+	if got := calls.Load(); got != 3 {
+		t.Errorf("expected 3 lookups with ttl=0, got %d", got)
+	}
+}
 
-	if r1 == r2 {
-		t.Error("each Resolve call should return a new *reverseproxy.Upstream")
+// TestUpstreamResolve_FailClosed asserts a resolution failure returns an error
+// and does NOT fall back to dialing the hostname.
+func TestUpstreamResolve_FailClosed(t *testing.T) {
+	stubLookup(t, func(context.Context, string, string) ([]netip.Addr, error) {
+		return nil, errors.New("nxdomain")
+	})
+	u := &Upstream{Host: "app.example.com", Port: 9090}
+	result, err := u.Resolve(context.Background(), dnsTTL, dnsTimeout, zaptest.NewLogger(t))
+	if err == nil {
+		t.Fatalf("expected error, got upstream %+v", result)
 	}
+	if result != nil {
+		t.Errorf("expected nil upstream on failure, got %+v", result)
+	}
+}
 
-	h1, _, err := net.SplitHostPort(r1.Dial)
-	if err != nil {
-		t.Fatalf("r1.Dial invalid: %v", err)
+// TestUpstreamResolve_CtxCancelled asserts a caller waiting on an in-flight
+// lookup bails when its request context is cancelled.
+func TestUpstreamResolve_CtxCancelled(t *testing.T) {
+	release := make(chan struct{})
+	var started sync.WaitGroup
+	started.Add(1)
+	var once sync.Once
+	stubLookup(t, func(context.Context, string, string) ([]netip.Addr, error) {
+		once.Do(started.Done)
+		<-release // block the in-flight lookup
+		return []netip.Addr{netip.MustParseAddr("10.0.0.7")}, nil
+	})
+	defer close(release)
+
+	u := &Upstream{Host: "app.example.com", Port: 8080}
+	// Leader goroutine claims the refresh slot and blocks in the stub.
+	go u.Resolve(context.Background(), dnsTTL, dnsTimeout, zap.NewNop())
+	started.Wait()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := u.Resolve(ctx, dnsTTL, dnsTimeout, zap.NewNop()); err == nil {
+		t.Error("expected cancelled context to abort the waiting caller")
 	}
-	h2, _, err := net.SplitHostPort(r2.Dial)
-	if err != nil {
-		t.Fatalf("r2.Dial invalid: %v", err)
+}
+
+// TestUpstreamResolve_Collapses asserts concurrent misses share one lookup.
+func TestUpstreamResolve_Collapses(t *testing.T) {
+	var calls atomic.Int64
+	release := make(chan struct{})
+	stubLookup(t, func(context.Context, string, string) ([]netip.Addr, error) {
+		calls.Add(1)
+		<-release
+		return []netip.Addr{netip.MustParseAddr("10.0.0.7")}, nil
+	})
+	u := &Upstream{Host: "app.example.com", Port: 8080}
+
+	const n = 20
+	var wg sync.WaitGroup
+	var start sync.WaitGroup
+	start.Add(n)
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func() {
+			defer wg.Done()
+			start.Done()
+			start.Wait() // release all goroutines together
+			if _, err := u.Resolve(context.Background(), time.Minute, dnsTimeout, zap.NewNop()); err != nil {
+				t.Errorf("resolve: %v", err)
+			}
+		}()
 	}
-	if net.ParseIP(h1) == nil {
-		t.Errorf("r1 host %q is not a valid IP", h1)
+	// Give goroutines time to pile onto the in-flight lookup, then release it.
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if got := calls.Load(); got != 1 {
+		t.Errorf("expected concurrent misses to collapse to 1 lookup, got %d", got)
 	}
-	if net.ParseIP(h2) == nil {
-		t.Errorf("r2 host %q is not a valid IP", h2)
+}
+
+// TestUpstreamResolve_FailureCollapses asserts concurrent callers hitting a
+// failing host share one lookup (negative cache) instead of serializing a
+// separate lookup each.
+// A null element in the JSON upstreams array must be a clean provisioning
+// error, not a nil-pointer panic during config load.
+func TestProvision_NullUpstream(t *testing.T) {
+	m := &Module{
+		Secret:    testSecret,
+		Upstreams: []*Upstream{nil},
+	}
+	err := m.Provision(caddy.Context{})
+	if err == nil {
+		t.Fatal("expected error for null upstream, got nil")
+	}
+	if !strings.Contains(err.Error(), "null") {
+		t.Errorf("expected 'null' in error, got: %v", err)
+	}
+}
+
+func TestUpstreamResolve_FailureCollapses(t *testing.T) {
+	var calls atomic.Int64
+	release := make(chan struct{})
+	stubLookup(t, func(context.Context, string, string) ([]netip.Addr, error) {
+		calls.Add(1)
+		<-release
+		return nil, errors.New("nxdomain")
+	})
+	u := &Upstream{Host: "app.example.com", Port: 8080}
+
+	const n = 20
+	var wg, start sync.WaitGroup
+	start.Add(n)
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func() {
+			defer wg.Done()
+			start.Done()
+			start.Wait()
+			if _, err := u.Resolve(context.Background(), time.Minute, dnsTimeout, zap.NewNop()); err == nil {
+				t.Error("expected error from failing host")
+			}
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if got := calls.Load(); got != 1 {
+		t.Errorf("expected concurrent failures to collapse to 1 lookup, got %d", got)
+	}
+}
+
+func TestModuleResolveAll_SkipsUnresolvable(t *testing.T) {
+	stubLookup(t, func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		if host == "good.example.com" {
+			return []netip.Addr{netip.MustParseAddr("10.0.0.7")}, nil
+		}
+		return nil, errors.New("nxdomain")
+	})
+	m := &Module{
+		logger:  zap.NewNop(),
+		ttl:     dnsTTL,
+		timeout: dnsTimeout,
+		Upstreams: []*Upstream{
+			{Host: "good.example.com", Port: 8080},
+			{Host: "bad.example.com", Port: 9090},
+		},
+	}
+	results := m.resolveAll(context.Background())
+	if len(results) != 1 {
+		t.Fatalf("expected 1 resolvable upstream, got %d", len(results))
+	}
+	if results[0].Dial != "10.0.0.7:8080" {
+		t.Errorf("unexpected dial %q", results[0].Dial)
 	}
 }

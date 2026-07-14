@@ -22,7 +22,35 @@ import (
 	"go.uber.org/zap"
 )
 
-const maxBodySize = 32 * 1024 * 1024
+const (
+	// maxBodySize caps the compressed download; maxDecompressedSize caps the
+	// decompressed archive so a gzip bomb cannot exhaust memory. The real
+	// ipverse archive is a few MiB compressed and tens of MiB decompressed, so
+	// both leave generous headroom.
+	maxBodySize         = 32 * 1024 * 1024
+	maxDecompressedSize = 512 * 1024 * 1024
+)
+
+var errTooLarge = errors.New("archive exceeds size limit")
+
+// cappedReader fails once more than max bytes have been read, so a decompression
+// bomb surfaces as an explicit error rather than an unbounded allocation.
+type cappedReader struct {
+	r io.Reader
+	n int64 // bytes remaining before the cap is exceeded
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	if c.n <= 0 {
+		return 0, errTooLarge
+	}
+	if int64(len(p)) > c.n {
+		p = p[:c.n]
+	}
+	n, err := c.r.Read(p)
+	c.n -= int64(n)
+	return n, err
+}
 
 type geoService struct {
 	TarballURL string
@@ -90,6 +118,13 @@ func (g *geoService) Lookup(ip netip.Addr) (string, bool) {
 func (m *geoService) Cancel() {
 	m.Logger.Info("geo service: cancelling background updater")
 	m.cancel()
+}
+
+// Destruct is called by the UsagePool when the last referencing module is
+// cleaned up, stopping the shared updater goroutine.
+func (m *geoService) Destruct() error {
+	m.Cancel()
+	return nil
 }
 
 type HTTPMeta struct {
@@ -176,7 +211,11 @@ func (u *updater) update() error {
 	)
 	req, err := http.NewRequestWithContext(u.Ctx, http.MethodGet, u.TarballURL, nil)
 	if err != nil {
-		panic(err)
+		u.Logger.Error("geo updater: failed to build HTTP request",
+			zap.String("tarball_url", u.TarballURL),
+			zap.Error(err),
+		)
+		return lib.ErrorsJoin(errorRequest, err)
 	}
 	req.Header.Set("User-Agent", "doors-caddy/1.0")
 	if u.meta.ETag != "" {
@@ -219,13 +258,23 @@ func (u *updater) update() error {
 		)
 		return lib.ErrorsJoin(errorRequest, fmt.Errorf("HTTP %s", resp.Status))
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBodySize))
+	// Read one byte past the cap so an oversized body is an explicit error
+	// rather than a silent truncation that later fails as a misleading parse
+	// error and retries forever.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBodySize+1))
 	if err != nil {
 		u.Logger.Error("geo updater: failed to read response body",
 			zap.String("tarball_url", u.TarballURL),
 			zap.Error(err),
 		)
 		return lib.ErrorsJoin(errorRequest, err)
+	}
+	if int64(len(data)) > maxBodySize {
+		u.Logger.Error("geo updater: tarball exceeds size limit",
+			zap.String("tarball_url", u.TarballURL),
+			zap.Int("limit_bytes", maxBodySize),
+		)
+		return lib.ErrorsJoin(errorRequest, fmt.Errorf("tarball exceeds %d byte limit", maxBodySize))
 	}
 
 	u.Logger.Debug("geo updater: database downloaded",
@@ -270,7 +319,8 @@ func parseTarball(data []byte, v4, v6 *bart.Table[string]) error {
 		return err
 	}
 	defer gz.Close()
-	tr := tar.NewReader(gz)
+	// Cap total decompressed bytes to bound a gzip bomb.
+	tr := tar.NewReader(&cappedReader{r: gz, n: maxDecompressedSize})
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -330,5 +380,9 @@ func extractCountry(name string) (string, bool) {
 }
 
 func jitter(dur time.Duration) time.Duration {
-	return dur + time.Duration(rand.Int63n(int64(dur/5))) - dur/10
+	span := int64(dur / 5)
+	if span <= 0 {
+		return dur
+	}
+	return dur + time.Duration(rand.Int63n(span)) - dur/10
 }

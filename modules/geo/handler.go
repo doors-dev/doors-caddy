@@ -31,7 +31,7 @@ func (m Module) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 	}
 	ip, err := clientIP(r)
 	if err != nil {
-		m.logger.Warn("geo handler: failed to get client IP, passing through",
+		m.logger.Debug("geo handler: failed to get client IP, passing through",
 			zap.Error(err),
 			zap.String("remote_addr", r.RemoteAddr),
 		)
@@ -44,7 +44,7 @@ func (m Module) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 	)
 	country, found := m.service.Lookup(ip)
 	if !found {
-		m.logger.Warn("geo handler: country not found for IP, database may not be ready, passing through",
+		m.logger.Debug("geo handler: country not found for IP, database may not be ready, passing through",
 			zap.String("ip", ip.String()),
 		)
 		return next.ServeHTTP(w, r)
@@ -55,7 +55,7 @@ func (m Module) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 	)
 	domain, exists := m.lookup[country]
 	if !exists {
-		m.logger.Warn("geo handler: no redirect configured for country, passing through",
+		m.logger.Debug("geo handler: no redirect configured for country, passing through",
 			zap.String("country", country),
 			zap.String("ip", ip.String()),
 		)
@@ -66,18 +66,30 @@ func (m Module) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 		zap.String("target_domain", domain),
 		zap.String("request_host", r.Host),
 	)
-	if domain == r.Host {
+	// Compare host-only, case-insensitively, so being already on the target
+	// (regardless of case or an explicit port) is detected and we don't loop.
+	reqHost, port := r.Host, ""
+	if h, p, splitErr := net.SplitHostPort(r.Host); splitErr == nil {
+		reqHost, port = h, p
+	}
+	if strings.EqualFold(reqHost, domain) {
 		m.logger.Debug("geo handler: already on target domain, passing through",
 			zap.String("host", r.Host),
 			zap.String("country", country),
 		)
 		return next.ServeHTTP(w, r)
 	}
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
+	// Default to https (what the README promises) and honor X-Forwarded-Proto
+	// from a TLS-terminating proxy, so we never downgrade https to http.
+	scheme := "https"
+	if r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "http"
 	}
-	redirectURL := scheme + "://" + domain + r.URL.RequestURI()
+	target := domain
+	if port != "" {
+		target = net.JoinHostPort(domain, port)
+	}
+	redirectURL := scheme + "://" + target + r.URL.RequestURI()
 	m.logger.Info("geo handler: redirecting",
 		zap.String("ip", ip.String()),
 		zap.String("country", country),
