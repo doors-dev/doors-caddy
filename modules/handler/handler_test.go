@@ -3,10 +3,16 @@ package handler
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/caddyserver/caddy/v2"
@@ -484,5 +490,183 @@ func TestSystemRequest_MultiUpstream_PerUpstreamPort(t *testing.T) {
 	}
 	if upstreams[0].Dial != "10.0.1.7:8081" {
 		t.Errorf("system request must dial the matched upstream's port: expected 10.0.1.7:8081, got %q", upstreams[0].Dial)
+	}
+}
+
+// dialFailure is the error reverse_proxy returns when it cannot reach any
+// upstream: a HandlerError wrapping the connection error.
+func dialFailure() error {
+	return caddyhttp.Error(http.StatusBadGateway, &net.OpError{
+		Op:   "dial",
+		Net:  "tcp",
+		Addr: &net.TCPAddr{IP: net.ParseIP("10.0.0.5"), Port: 8080},
+		Err:  syscall.ECONNREFUSED,
+	})
+}
+
+func systemRequest(t *testing.T, m *Module, ip string) *http.Request {
+	t.Helper()
+	return testRequest("GET", "/~/"+m.cipher.Encode(mustParseAddr(ip))+"/api", "example.com")
+}
+
+func TestSystemRequest_DeadPod_Gone(t *testing.T) {
+	m := provisionedModule(t)
+	req := systemRequest(t, m, "10.0.0.5")
+
+	rr := httptest.NewRecorder()
+	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
+		return dialFailure()
+	}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if rr.Code != http.StatusGone {
+		t.Errorf("expected 410 Gone for an unreachable pinned pod, got %d", rr.Code)
+	}
+}
+
+func TestSystemRequest_DeadPod_AfterWrite_NotRewritten(t *testing.T) {
+	m := provisionedModule(t)
+	req := systemRequest(t, m, "10.0.0.5")
+
+	rr := httptest.NewRecorder()
+	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("streamed"))
+		return dialFailure()
+	}))
+	if err == nil {
+		t.Fatal("expected the error to pass through once the response has started")
+	}
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected the already-sent 200 to stand, got %d", rr.Code)
+	}
+	if rr.Body.String() != "streamed" {
+		t.Errorf("expected the streamed body to survive, got %q", rr.Body.String())
+	}
+}
+
+func TestSystemRequest_ClientCancelled_NotGone(t *testing.T) {
+	m := provisionedModule(t)
+	req := systemRequest(t, m, "10.0.0.5")
+
+	rr := httptest.NewRecorder()
+	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
+		return caddyhttp.Error(http.StatusBadGateway, &net.OpError{
+			Op: "dial", Net: "tcp", Err: context.Canceled,
+		})
+	}))
+	if err == nil {
+		t.Fatal("expected a cancelled client to pass through, not become 410")
+	}
+	if rr.Code == http.StatusGone {
+		t.Error("a cancelled request must not be reported as Gone")
+	}
+}
+
+// Go wraps some cancellations in unexported error types errors.Is cannot see;
+// reverse_proxy matches them by message, so this path must too.
+func TestSystemRequest_CancelledByMessage_NotGone(t *testing.T) {
+	m := provisionedModule(t)
+	req := systemRequest(t, m, "10.0.0.5")
+
+	rr := httptest.NewRecorder()
+	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
+		return caddyhttp.Error(http.StatusBadGateway, &net.OpError{
+			Op: "read", Net: "tcp", Err: errors.New("operation was canceled"),
+		})
+	}))
+	if err == nil {
+		t.Fatal("expected a cancelled request to pass through, not become 410")
+	}
+	if rr.Code == http.StatusGone {
+		t.Error("a cancelled request must not be reported as Gone")
+	}
+}
+
+func TestSystemRequest_UpstreamError_NotGone(t *testing.T) {
+	m := provisionedModule(t)
+	req := systemRequest(t, m, "10.0.0.5")
+
+	rr := httptest.NewRecorder()
+	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
+		return caddyhttp.Error(http.StatusBadGateway, errors.New("upstream answered badly"))
+	}))
+	if err == nil {
+		t.Fatal("expected a non-transport error to pass through")
+	}
+	if rr.Code == http.StatusGone {
+		t.Error("an upstream error must not be reported as Gone")
+	}
+}
+
+func TestSystemRequest_DialTimeout_Gone(t *testing.T) {
+	m := provisionedModule(t)
+	req := systemRequest(t, m, "10.0.0.5")
+
+	rr := httptest.NewRecorder()
+	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
+		return caddyhttp.Error(http.StatusGatewayTimeout, &net.OpError{
+			Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded,
+		})
+	}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if rr.Code != http.StatusGone {
+		t.Errorf("expected 410 Gone for a blackholed pod (504), got %d", rr.Code)
+	}
+}
+
+func TestSystemRequest_DeadPod_AfterBodyWrite_NotRewritten(t *testing.T) {
+	m := provisionedModule(t)
+	req := systemRequest(t, m, "10.0.0.5")
+
+	rr := httptest.NewRecorder()
+	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
+		_, _ = w.Write([]byte("streamed"))
+		return dialFailure()
+	}))
+	if err == nil {
+		t.Fatal("expected the error to pass through once bytes have been written")
+	}
+	if rr.Code == http.StatusGone {
+		t.Error("a started response must not be rewritten as Gone")
+	}
+}
+
+func TestSystemRequest_DeadPod_AfterReadFrom_NotRewritten(t *testing.T) {
+	m := provisionedModule(t)
+	req := systemRequest(t, m, "10.0.0.5")
+
+	rr := httptest.NewRecorder()
+	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
+		if _, err := io.Copy(w, strings.NewReader("streamed")); err != nil {
+			t.Fatalf("copy: %v", err)
+		}
+		return dialFailure()
+	}))
+	if err == nil {
+		t.Fatal("expected the error to pass through once the body has been copied")
+	}
+	if rr.Code == http.StatusGone {
+		t.Error("a response started via ReadFrom must not be rewritten as Gone")
+	}
+}
+
+func TestCommonRequest_DialFailure_NotGone(t *testing.T) {
+	stubClusterDNS(t)
+	m := provisionedModule(t)
+	req := testRequest("GET", "/page", "example.com")
+
+	rr := httptest.NewRecorder()
+	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
+		return dialFailure()
+	}))
+	if err == nil {
+		t.Fatal("expected the error to pass through on the common path")
+	}
+	if rr.Code == http.StatusGone {
+		t.Error("only token-pinned requests may be reported as Gone")
 	}
 }

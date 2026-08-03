@@ -12,9 +12,9 @@ and geo-IP redirects.
   cookie-based server affinity.
 - **Pod-level routing** — Doors system requests (`/~/*`) reach the exact
   pod that owns the session, even mid-rollout.
-- **Invalid token handling** — system requests with unrecognised tokens
-  receive `410 Gone`. The Doors client triggers a full reload, landing on
-  the fresh deployment.
+- **Invalid token handling** — system requests with unrecognised tokens,
+  or tokens naming a pod that has since exited, receive `410 Gone`. The
+  Doors client triggers a full reload, landing on the fresh deployment.
 - **Static Caddy config** — hosts resolve to fresh deployments
   automatically; no config changes needed during a rollout.
 - **Geo-IP redirects** — visitor IP matched against auto-updating country
@@ -230,6 +230,14 @@ the instance that owns the session — whether the pod is fresh or
 draining. If the token fails to decrypt or matches no CIDR,
 `doors_handler` returns `410 Gone` and the Doors client performs a full
 page reload.
+
+A pinned pod can also be gone outright — its instances outlived it, or it
+was drained and exited. The token still decrypts and its IP still matches
+a CIDR, so the pod is dialled and the connection fails. `doors_handler`
+reports that as `410 Gone` too, rather than letting it surface as the
+`502` the client would retry forever. The status is only rewritten while
+the response has not started; once bytes are on the wire the proxy error
+passes through untouched.
 
 **Normal requests, single upstream**. `doors_handler` resolves the host
 to a pod IP via DNS and stores the raw IP upstream. `doors_upstreams`

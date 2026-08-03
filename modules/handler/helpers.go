@@ -1,6 +1,9 @@
 package handler
 
 import (
+	"context"
+	"errors"
+	"net"
 	"net/http"
 	"strings"
 )
@@ -26,4 +29,12 @@ func tokenFromCookie(name string, r *http.Request) (string, bool) {
 		return "", false
 	}
 	return c.Value, true
+}
+
+func upstreamUnreachable(err error) bool {
+	if errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "operation was canceled") {
+		return false
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr)
 }

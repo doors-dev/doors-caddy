@@ -30,7 +30,17 @@ func (m *Module) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 		w.WriteHeader(http.StatusGone)
 		return nil
 	}
-	return next.ServeHTTP(w, r)
+	rec := caddyhttp.NewResponseRecorder(w, nil, nil)
+	err := next.ServeHTTP(rec, r)
+	if err == nil || rec.Status() != 0 || !upstreamUnreachable(err) {
+		return err
+	}
+	m.logger.Debug("doors handler: pinned pod unreachable, reporting Gone",
+		zap.String("path", r.URL.Path),
+		zap.Error(err),
+	)
+	w.WriteHeader(http.StatusGone)
+	return nil
 }
 
 func (m *Module) setSystemUpstreams(token string, r *http.Request) bool {
