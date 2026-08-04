@@ -233,11 +233,14 @@ page reload.
 
 A pinned pod can also be gone outright — its instances outlived it, or it
 was drained and exited. The token still decrypts and its IP still matches
-a CIDR, so the pod is dialled and the connection fails. `doors_handler`
-reports that as `410 Gone` too, rather than letting it surface as the
-`502` the client would retry forever. The status is only rewritten while
-the response has not started; once bytes are on the wire the proxy error
-passes through untouched.
+a CIDR, so the corpse is dialled and the dial fails. `doors_handler` then
+resolves the deployment's current address and, if it differs, replays the
+request there; that instance does not hold the session, so it answers
+`410 Gone` itself and the client reloads. If the address is unchanged or
+unresolvable the failure is transient and surfaces as `502`.
+
+Only a failed dial is replayed — nothing was sent, so it is safe even for
+a `POST`.
 
 **Normal requests, single upstream**. `doors_handler` resolves the host
 to a pod IP via DNS and stores the raw IP upstream. `doors_upstreams`

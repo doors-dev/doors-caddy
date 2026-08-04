@@ -1,11 +1,11 @@
 package handler
 
 import (
-	"context"
 	"errors"
-	"net"
 	"net/http"
 	"strings"
+
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp/reverseproxy"
 )
 
 func tokenFromPath(path string) (string, bool) {
@@ -31,10 +31,10 @@ func tokenFromCookie(name string, r *http.Request) (string, bool) {
 	return c.Value, true
 }
 
+// upstreamUnreachable reports whether err is a failure to dial the pinned pod. Caddy wraps dial
+// failures in reverseproxy.DialError, which has no Unwrap; errors from an established connection
+// are not wrapped and stay 502, since a live pod produces those too.
 func upstreamUnreachable(err error) bool {
-	if errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "operation was canceled") {
-		return false
-	}
-	var opErr *net.OpError
-	return errors.As(err, &opErr)
+	var dialErr reverseproxy.DialError
+	return errors.As(err, &dialErr)
 }

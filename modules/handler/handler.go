@@ -26,7 +26,8 @@ func (m *Module) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 	m.logger.Debug("doors handler: system path matched",
 		zap.String("path", r.URL.Path),
 	)
-	if !m.setSystemUpstreams(token, r) {
+	pinned, owner, ok := m.setSystemUpstreams(token, r)
+	if !ok {
 		w.WriteHeader(http.StatusGone)
 		return nil
 	}
@@ -35,15 +36,23 @@ func (m *Module) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 	if err == nil || rec.Status() != 0 || !upstreamUnreachable(err) {
 		return err
 	}
-	m.logger.Debug("doors handler: pinned pod unreachable, reporting Gone",
+	live, resolveErr := owner.Resolve(r.Context(), m.ttl, m.timeout, m.logger)
+	if resolveErr != nil || live.Dial == pinned {
+		return err
+	}
+	m.logger.Debug("doors handler: pinned pod unreachable, retrying on the live deployment",
 		zap.String("path", r.URL.Path),
+		zap.String("pinned", pinned),
+		zap.String("live", live.Dial),
 		zap.Error(err),
 	)
-	w.WriteHeader(http.StatusGone)
-	return nil
+	common.SetUpstreams(r, []*reverseproxy.Upstream{live})
+	return next.ServeHTTP(w, r)
 }
 
-func (m *Module) setSystemUpstreams(token string, r *http.Request) bool {
+// setSystemUpstreams pins the request to the pod named by the token, returning the dial it pinned
+// and the upstream whose CIDR matched it.
+func (m *Module) setSystemUpstreams(token string, r *http.Request) (string, *Upstream, bool) {
 	ip, err := m.cipher.Decode(token)
 	if err != nil {
 		// Bad tokens are attacker-triggerable; Debug avoids a log flood.
@@ -54,7 +63,7 @@ func (m *Module) setSystemUpstreams(token string, r *http.Request) bool {
 			zap.String("host", r.Host),
 			zap.String("remote_addr", r.RemoteAddr),
 		)
-		return false
+		return "", nil, false
 	}
 	m.logger.Debug("doors handler: token decoded",
 		zap.String("ip", ip.String()),
@@ -67,20 +76,16 @@ func (m *Module) setSystemUpstreams(token string, r *http.Request) bool {
 			zap.String("ip", ip.String()),
 			zap.String("cidr", upstream.CIDR),
 		)
-		common.SetUpstreams(r, []*reverseproxy.Upstream{{
-			Dial: net.JoinHostPort(
-				ip.String(),
-				strconv.Itoa(upstream.Port),
-			),
-		}})
-		return true
+		dial := net.JoinHostPort(ip.String(), strconv.Itoa(upstream.Port))
+		common.SetUpstreams(r, []*reverseproxy.Upstream{{Dial: dial}})
+		return dial, upstream, true
 	}
 	m.logger.Debug("doors handler: no CIDR match for system request",
 		zap.String("ip", ip.String()),
 		zap.String("method", r.Method),
 		zap.String("path", r.URL.Path),
 	)
-	return false
+	return "", nil, false
 }
 
 func (m *Module) setCommonUpstreams(r *http.Request) {

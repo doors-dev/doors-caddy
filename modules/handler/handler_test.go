@@ -11,9 +11,11 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
+	"unsafe"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
@@ -493,10 +495,24 @@ func TestSystemRequest_MultiUpstream_PerUpstreamPort(t *testing.T) {
 	}
 }
 
-// dialFailure is the error reverse_proxy returns when it cannot reach any
-// upstream: a HandlerError wrapping the connection error.
-func dialFailure() error {
-	return caddyhttp.Error(http.StatusBadGateway, &net.OpError{
+// realDialError builds a reverseproxy.DialError, whose embedded error field is unexported and so
+// reachable only by reflection.
+func realDialError(t *testing.T, inner error) error {
+	t.Helper()
+	v := reflect.New(reflect.TypeOf(reverseproxy.DialError{})).Elem()
+	f := v.Field(0)
+	reflect.NewAt(f.Type(), unsafe.Pointer(f.UnsafeAddr())).Elem().Set(reflect.ValueOf(inner))
+	err, ok := v.Interface().(error)
+	if !ok {
+		t.Fatal("reverseproxy.DialError no longer implements error")
+	}
+	return err
+}
+
+// dialFailure is what reverse_proxy returns for an unreachable upstream.
+func dialFailure(t *testing.T) error {
+	t.Helper()
+	return dialFailureWrapped(t, &net.OpError{
 		Op:   "dial",
 		Net:  "tcp",
 		Addr: &net.TCPAddr{IP: net.ParseIP("10.0.0.5"), Port: 8080},
@@ -504,25 +520,167 @@ func dialFailure() error {
 	})
 }
 
-func systemRequest(t *testing.T, m *Module, ip string) *http.Request {
-	t.Helper()
-	return testRequest("GET", "/~/"+m.cipher.Encode(mustParseAddr(ip))+"/api", "example.com")
+// postDialFailure is a connection lost after a successful dial, which a live pod also produces.
+func postDialFailure() error {
+	return caddyhttp.Error(http.StatusBadGateway, &net.OpError{
+		Op:   "read",
+		Net:  "tcp",
+		Addr: &net.TCPAddr{IP: net.ParseIP("10.0.0.5"), Port: 8080},
+		Err:  syscall.ECONNRESET,
+	})
 }
 
-func TestSystemRequest_DeadPod_Gone(t *testing.T) {
-	m := provisionedModule(t)
-	req := systemRequest(t, m, "10.0.0.5")
+// dialFailureWrapped wraps inner as caddy's transport does.
+func dialFailureWrapped(t *testing.T, inner error) error {
+	t.Helper()
+	return caddyhttp.Error(http.StatusBadGateway, realDialError(t, inner))
+}
 
+// TestUpstreamUnreachable_ThroughDialError covers errors as caddy delivers them, wrapped in
+// DialError.
+func TestUpstreamUnreachable_ThroughDialError(t *testing.T) {
+	timeout := &net.OpError{
+		Op:   "dial",
+		Net:  "tcp",
+		Addr: &net.TCPAddr{IP: net.ParseIP("10.42.1.60"), Port: 8080},
+		Err:  os.ErrDeadlineExceeded,
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"dial timeout through DialError", dialFailureWrapped(t, timeout), true},
+		{"connection refused through DialError", dialFailureWrapped(t, &net.OpError{
+			Op: "dial", Net: "tcp",
+			Addr: &net.TCPAddr{IP: net.ParseIP("10.42.1.60"), Port: 8080},
+			Err:  syscall.ECONNREFUSED,
+		}), true},
+		{"host unreachable", dialFailureWrapped(t, &net.OpError{
+			Op: "dial", Net: "tcp",
+			Addr: &net.TCPAddr{IP: net.ParseIP("10.42.1.60"), Port: 8080},
+			Err:  syscall.EHOSTUNREACH,
+		}), true},
+		{"cancelled dial", dialFailureWrapped(t, &net.OpError{
+			Op: "dial", Net: "tcp", Err: errors.New("operation was canceled"),
+		}), true},
+		{"post-dial reset (healthy pod possible)", postDialFailure(), false},
+		{"upstream read timeout", caddyhttp.Error(http.StatusGatewayTimeout, &net.OpError{
+			Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded,
+		}), false},
+		{"no upstreams available", caddyhttp.Error(http.StatusServiceUnavailable,
+			errors.New("no upstreams available")), false},
+		{"dial error flattened by %v", caddyhttp.Error(http.StatusBadGateway,
+			fmt.Errorf("making dial info: %v", &net.OpError{Op: "dial", Net: "tcp"})), false},
+		{"nil", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := upstreamUnreachable(tc.err); got != tc.want {
+				t.Errorf("upstreamUnreachable(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSystemRequest_DeadPod_RetriesOnLiveDeployment: a dial timeout to a pod that is no longer the
+// live one is retried against the live deployment, whose instance answers 410 itself.
+func TestSystemRequest_DeadPod_RetriesOnLiveDeployment(t *testing.T) {
+	stubClusterDNS(t)
+	m := provisionedModule(t)
+	req := systemRequest(t, m, "10.0.0.9")
+
+	var dials []string
 	rr := httptest.NewRecorder()
 	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
-		return dialFailure()
+		ups := common.GetUpstreams(r)
+		if len(ups) != 1 {
+			t.Fatalf("expected exactly one upstream, got %d", len(ups))
+		}
+		dials = append(dials, ups[0].Dial)
+		if len(dials) == 1 {
+			return dialFailureWrapped(t, &net.OpError{
+				Op: "dial", Net: "tcp",
+				Addr: &net.TCPAddr{IP: net.ParseIP("10.0.0.9"), Port: 8080},
+				Err:  os.ErrDeadlineExceeded,
+			})
+		}
+		w.WriteHeader(http.StatusGone)
+		return nil
 	}))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if rr.Code != http.StatusGone {
-		t.Errorf("expected 410 Gone for an unreachable pinned pod, got %d", rr.Code)
+	if len(dials) != 2 {
+		t.Fatalf("expected 2 attempts, got %d (%v)", len(dials), dials)
 	}
+	if dials[0] != "10.0.0.9:8080" {
+		t.Errorf("first attempt dialled %q, want the pinned pod 10.0.0.9:8080", dials[0])
+	}
+	if dials[1] != "10.0.0.5:8080" {
+		t.Errorf("retry dialled %q, want the live deployment 10.0.0.5:8080", dials[1])
+	}
+	if rr.Code != http.StatusGone {
+		t.Errorf("status = %d, want the 410 produced by the live instance", rr.Code)
+	}
+}
+
+// TestSystemRequest_UnreachableButStillLive_NoRetry: the pinned pod is still the live one, so the
+// failure is transient and must surface as 502 for the client to retry, not a forced reload.
+func TestSystemRequest_UnreachableButStillLive_NoRetry(t *testing.T) {
+	stubClusterDNS(t)
+	m := provisionedModule(t)
+	req := systemRequest(t, m, "10.0.0.5")
+
+	attempts := 0
+	rr := httptest.NewRecorder()
+	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
+		attempts++
+		return dialFailureWrapped(t, &net.OpError{
+			Op: "dial", Net: "tcp",
+			Addr: &net.TCPAddr{IP: net.ParseIP("10.0.0.5"), Port: 8080},
+			Err:  os.ErrDeadlineExceeded,
+		})
+	}))
+	if err == nil {
+		t.Fatal("expected the proxy error to surface, got nil")
+	}
+	if attempts != 1 {
+		t.Errorf("attempts = %d, want 1 (no retry when the pinned pod is the live one)", attempts)
+	}
+	if rr.Code == http.StatusGone {
+		t.Error("must not report Gone for a pod that is still the live deployment")
+	}
+}
+
+// TestSystemRequest_DeadPod_ResolutionFails_NoRetry: with no live address to retry against, the
+// proxy error surfaces unchanged.
+func TestSystemRequest_DeadPod_ResolutionFails_NoRetry(t *testing.T) {
+	stubLookup(t, func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+		return nil, errors.New("dns down")
+	})
+	m := provisionedModule(t)
+	req := systemRequest(t, m, "10.0.0.9")
+
+	attempts := 0
+	rr := httptest.NewRecorder()
+	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
+		attempts++
+		return dialFailure(t)
+	}))
+	if err == nil {
+		t.Fatal("expected the proxy error to surface, got nil")
+	}
+	if attempts != 1 {
+		t.Errorf("attempts = %d, want 1", attempts)
+	}
+	if rr.Code == http.StatusGone {
+		t.Error("must not report Gone when the live deployment could not be resolved")
+	}
+}
+
+func systemRequest(t *testing.T, m *Module, ip string) *http.Request {
+	t.Helper()
+	return testRequest("GET", "/~/"+m.cipher.Encode(mustParseAddr(ip))+"/api", "example.com")
 }
 
 func TestSystemRequest_DeadPod_AfterWrite_NotRewritten(t *testing.T) {
@@ -533,7 +691,7 @@ func TestSystemRequest_DeadPod_AfterWrite_NotRewritten(t *testing.T) {
 	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("streamed"))
-		return dialFailure()
+		return dialFailure(t)
 	}))
 	if err == nil {
 		t.Fatal("expected the error to pass through once the response has started")
@@ -543,44 +701,6 @@ func TestSystemRequest_DeadPod_AfterWrite_NotRewritten(t *testing.T) {
 	}
 	if rr.Body.String() != "streamed" {
 		t.Errorf("expected the streamed body to survive, got %q", rr.Body.String())
-	}
-}
-
-func TestSystemRequest_ClientCancelled_NotGone(t *testing.T) {
-	m := provisionedModule(t)
-	req := systemRequest(t, m, "10.0.0.5")
-
-	rr := httptest.NewRecorder()
-	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
-		return caddyhttp.Error(http.StatusBadGateway, &net.OpError{
-			Op: "dial", Net: "tcp", Err: context.Canceled,
-		})
-	}))
-	if err == nil {
-		t.Fatal("expected a cancelled client to pass through, not become 410")
-	}
-	if rr.Code == http.StatusGone {
-		t.Error("a cancelled request must not be reported as Gone")
-	}
-}
-
-// Go wraps some cancellations in unexported error types errors.Is cannot see;
-// reverse_proxy matches them by message, so this path must too.
-func TestSystemRequest_CancelledByMessage_NotGone(t *testing.T) {
-	m := provisionedModule(t)
-	req := systemRequest(t, m, "10.0.0.5")
-
-	rr := httptest.NewRecorder()
-	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
-		return caddyhttp.Error(http.StatusBadGateway, &net.OpError{
-			Op: "read", Net: "tcp", Err: errors.New("operation was canceled"),
-		})
-	}))
-	if err == nil {
-		t.Fatal("expected a cancelled request to pass through, not become 410")
-	}
-	if rr.Code == http.StatusGone {
-		t.Error("a cancelled request must not be reported as Gone")
 	}
 }
 
@@ -600,24 +720,6 @@ func TestSystemRequest_UpstreamError_NotGone(t *testing.T) {
 	}
 }
 
-func TestSystemRequest_DialTimeout_Gone(t *testing.T) {
-	m := provisionedModule(t)
-	req := systemRequest(t, m, "10.0.0.5")
-
-	rr := httptest.NewRecorder()
-	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
-		return caddyhttp.Error(http.StatusGatewayTimeout, &net.OpError{
-			Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded,
-		})
-	}))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if rr.Code != http.StatusGone {
-		t.Errorf("expected 410 Gone for a blackholed pod (504), got %d", rr.Code)
-	}
-}
-
 func TestSystemRequest_DeadPod_AfterBodyWrite_NotRewritten(t *testing.T) {
 	m := provisionedModule(t)
 	req := systemRequest(t, m, "10.0.0.5")
@@ -625,7 +727,7 @@ func TestSystemRequest_DeadPod_AfterBodyWrite_NotRewritten(t *testing.T) {
 	rr := httptest.NewRecorder()
 	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
 		_, _ = w.Write([]byte("streamed"))
-		return dialFailure()
+		return dialFailure(t)
 	}))
 	if err == nil {
 		t.Fatal("expected the error to pass through once bytes have been written")
@@ -644,7 +746,7 @@ func TestSystemRequest_DeadPod_AfterReadFrom_NotRewritten(t *testing.T) {
 		if _, err := io.Copy(w, strings.NewReader("streamed")); err != nil {
 			t.Fatalf("copy: %v", err)
 		}
-		return dialFailure()
+		return dialFailure(t)
 	}))
 	if err == nil {
 		t.Fatal("expected the error to pass through once the body has been copied")
@@ -661,7 +763,7 @@ func TestCommonRequest_DialFailure_NotGone(t *testing.T) {
 
 	rr := httptest.NewRecorder()
 	err := m.ServeHTTP(rr, req, nextHandler(func(w http.ResponseWriter, r *http.Request) error {
-		return dialFailure()
+		return dialFailure(t)
 	}))
 	if err == nil {
 		t.Fatal("expected the error to pass through on the common path")
