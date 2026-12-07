@@ -59,6 +59,25 @@ xcaddy build --with github.com/doors-dev/doors-caddy/plugin
 This imports the `plugin/` package which registers `doors_geo`, `doors_handler`,
 and `doors_upstreams`.
 
+### Docker image
+
+A prebuilt image (Caddy standard modules + Doors modules, `linux/amd64` and
+`linux/arm64`) is published to GitHub Container Registry:
+
+```
+ghcr.io/doors-dev/doors-caddy:<version>   # e.g. 0.1.10, from tag v0.1.10
+ghcr.io/doors-dev/doors-caddy:latest      # latest release tag
+ghcr.io/doors-dev/doors-caddy:main        # tip of main
+```
+
+It is based on the official `caddy` image, so it reads
+`/etc/caddy/Caddyfile` and stores state in `/data` and `/config`. Mount your
+Caddyfile there (e.g. from a ConfigMap in Kubernetes). To build it yourself:
+
+```sh
+docker build -t doors-caddy .
+```
+
 ## Secret
 
 ```sh
